@@ -46,10 +46,11 @@ jobs:
       # Build musl against the same cross compiler and link through musl-gcc.
       - name: Build static musl
         run: |
-          curl -fsSL https://musl.libc.org/releases/musl-1.2.5.tar.gz -o /tmp/musl.tar.gz
+          curl -fsSL --max-time 120 https://github.com/bminor/musl/archive/refs/tags/v1.2.5.tar.gz -o /tmp/musl.tar.gz
           tar -xzf /tmp/musl.tar.gz -C /tmp
+          MUSL_SRC=$(tar -tzf /tmp/musl.tar.gz | head -1 | cut -d/ -f1)
           (
-            cd /tmp/musl-1.2.5 &&
+            cd "/tmp/$MUSL_SRC" &&
             CC='${{ matrix.cc }}' ./configure --prefix="$HOME/musl-root" &&
             make -j"$(nproc)" install
           )
