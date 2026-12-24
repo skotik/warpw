@@ -8,125 +8,106 @@ on:
 permissions:
   contents: write
 
+# Single-job pipeline: one VM builds every target sequentially.
+#
+# Why not a matrix? Each matrix entry pays VM startup + apt + a full musl
+# build on its own runner, and billed minutes round up per job (Linux bills
+# 1:1). The consolidated pipeline spends roughly a third of the runner
+# minutes per run; wall time is a bit longer, which is fine for a release
+# workflow that runs on tags only.
 jobs:
   build:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x86_64-linux
-            cc: cc
-            apt: ''
-          - name: i686-linux
-            cc: i686-linux-gnu-gcc
-            apt: gcc-i686-linux-gnu
-          - name: aarch64-linux
-            cc: aarch64-linux-gnu-gcc
-            apt: gcc-aarch64-linux-gnu
-          - name: armv6-soft-linux
-            cc: arm-linux-gnueabi-gcc
-            apt: gcc-arm-linux-gnueabi
-          - name: armv7-soft-linux
-            cc: arm-linux-gnueabi-gcc
-            apt: gcc-arm-linux-gnueabi
-          - name: armv7-hard-linux
-            cc: arm-linux-gnueabihf-gcc
-            apt: gcc-arm-linux-gnueabihf
     steps:
       - uses: actions/checkout@v7
 
+      # Every cross toolchain in one apt transaction (one update, one resolve).
       - name: Install cross toolchains
-        if: matrix.apt != ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt }}
+          sudo apt-get install -y --no-install-recommends \
+            gcc-i686-linux-gnu \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            gcc-arm-linux-gnueabihf \
+            gcc-mingw-w64
 
-      # Static glibc binaries weigh ~0.8-1.1 MB; static musl gives ~260 KB.
-      # Build musl against the same cross compiler and link through musl-gcc.
+      # Build static musl out-of-tree from the vendored upstream tarball
+      # (.github/deps/musl-1.2.5.tar.gz, MIT, (c) Rich Felker et al.,
+      # sha256 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4;
+      # license text: .github/deps/musl-1.2.5-COPYRIGHT). No network downloads:
+      # musl.libc.org times out from runners (curl exit 28), the Debian pool
+      # mirror was a workaround for exactly that.
+      #
+      # One root per toolchain triplet; arm-soft serves both armv6-soft and
+      # armv7-soft — identical compiler and identical musl flags, the
+      # per-target -march only applies to warpw objects, so both targets
+      # link exactly the same musl objects as the old matrix setup did.
       - name: Build static musl
         run: |
-          for u in \
-            https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz \
-            https://musl.libc.org/releases/musl-1.2.5.tar.gz; do
-            curl -fsSL --max-time 90 "$u" -o /tmp/musl.tar.gz && break
-          done
-          tar -xzf /tmp/musl.tar.gz -C /tmp
-          MUSL_SRC=$(tar -tzf /tmp/musl.tar.gz | head -1 | cut -d/ -f1)
-          (
-            cd "/tmp/$MUSL_SRC" &&
-            CC='${{ matrix.cc }}' ./configure --prefix="$HOME/musl-root" &&
+          tar -xzf .github/deps/musl-1.2.5.tar.gz -C /tmp
+          MUSL_SRC=/tmp/musl-1.2.5
+          build_musl() { # $1 = CC, $2 = prefix
+            b="/tmp/musl-build-$(basename "$2")"
+            mkdir -p "$b" && cd "$b"
+            CC="$1" "$MUSL_SRC/configure" --prefix="$2"
             make -j"$(nproc)" install
-          )
+          }
+          build_musl cc                      "$HOME/musl-root/x86_64"
+          build_musl i686-linux-gnu-gcc      "$HOME/musl-root/i686"
+          build_musl aarch64-linux-gnu-gcc   "$HOME/musl-root/aarch64"
+          build_musl arm-linux-gnueabi-gcc   "$HOME/musl-root/arm-soft"
+          build_musl arm-linux-gnueabihf-gcc "$HOME/musl-root/arm-hard"
 
+      # All targets in one working tree. NOTE: object files land in the tree
+      # root without a NAME suffix, so 'make clean' between targets is
+      # mandatory — otherwise the next target would link the previous
+      # target's stale objects (the matrix never hit this because every
+      # entry ran on a fresh VM).
       - name: Build
         run: |
-          case '${{ matrix.name }}' in
-            armv6-soft-linux) ARCH='-march=armv6 -mfloat-abi=soft' ;;
-            armv7-soft-linux) ARCH='-march=armv7-a -mfloat-abi=soft' ;;
-            armv7-hard-linux) ARCH='-march=armv7-a -mfpu=vfpv3-d16' ;;
-            *) ARCH='' ;;
-          esac
-          make NAME='${{ matrix.name }}' CC="$HOME/musl-root/bin/musl-gcc" \
-               ARCH="$ARCH" CFLAGS='-Os -Wall -Wextra -Wno-clobbered' \
-               LDFLAGS='-static -s -Wl,--gc-sections'
-          file bin/warpw-${{ matrix.name }}
-          stat -c '%s bytes' bin/warpw-${{ matrix.name }}
+          M="$HOME/musl-root"
+          build() { # $1 = name, $2 = CC, $3 = ARCH
+            make NAME="$1" CC="$2" ARCH="$3" \
+                 CFLAGS='-Os -Wall -Wextra -Wno-clobbered' \
+                 LDFLAGS='-static -s -Wl,--gc-sections'
+            file "bin/warpw-$1"
+            stat -c '%s bytes' "bin/warpw-$1"
+            make clean
+          }
+          build x86_64-linux     "$M/x86_64/bin/musl-gcc"   ''
+          build i686-linux       "$M/i686/bin/musl-gcc"     ''
+          build aarch64-linux    "$M/aarch64/bin/musl-gcc"  ''
+          build armv6-soft-linux "$M/arm-soft/bin/musl-gcc" '-march=armv6 -mfloat-abi=soft'
+          build armv7-soft-linux "$M/arm-soft/bin/musl-gcc" '-march=armv7-a -mfloat-abi=soft'
+          build armv7-hard-linux "$M/arm-hard/bin/musl-gcc" '-march=armv7-a -mfpu=vfpv3-d16'
+          # win64/win32 objects carry .w64/.w32 suffixes and cannot clash
+          # with each other, no clean needed between them.
+          make win64 CC=x86_64-w64-mingw32-gcc
+          file bin/warpw-win64.exe
+          make win32 CC=i686-w64-mingw32-gcc
+          file bin/warpw-win32.exe
+          ls -la bin/
 
-      - name: Smoke test (host binary only)
-        if: matrix.name == 'x86_64-linux'
+      - name: Smoke test (host binary)
         run: ./bin/warpw-x86_64-linux -h
 
+      # One bundle instead of 8 per-target artifacts; binaries live on in the
+      # release assets, the artifact itself is only a debugging convenience
+      # (also the only output of manual workflow_dispatch runs).
       - uses: actions/upload-artifact@v7
         with:
-          name: warpw-${{ matrix.name }}
-          path: bin/warpw-${{ matrix.name }}
-
-  build-windows:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: win64
-            cc: x86_64-w64-mingw32-gcc
-          - name: win32
-            cc: i686-w64-mingw32-gcc
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install mingw-w64
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64
-
-      - name: Build
-        run: |
-          make ${{ matrix.name }} CC='${{ matrix.cc }}'
-          file bin/warpw-${{ matrix.name }}.exe
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: warpw-${{ matrix.name }}
-          path: bin/warpw-${{ matrix.name }}.exe
-
-  release:
-    needs: [build, build-windows]
-    runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
+          name: warpw-binaries
+          path: bin/warpw-*
+          retention-days: 1
 
       - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p release
-          find artifacts -type f -name 'warpw-*' -exec cp {} release/ \;
+          cp bin/warpw-* release/
           ( cd release && sha256sum warpw-* > sha256sums.txt && ls -la )
           gh release create "${{ github.ref_name }}" \
              --title "warpw ${{ github.ref_name }}" \

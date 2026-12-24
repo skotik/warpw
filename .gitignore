@@ -11,6 +11,8 @@ dist/
 # archives
 *.tar.gz
 *.zip
+# vendored upstream musl source tarball for CI is the one exception
+!.github/deps/musl-1.2.5.tar.gz
 
 # editor / OS noise
 .vscode/
