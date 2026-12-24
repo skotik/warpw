@@ -46,7 +46,11 @@ jobs:
       # Build musl against the same cross compiler and link through musl-gcc.
       - name: Build static musl
         run: |
-          curl -fsSL --max-time 120 https://github.com/bminor/musl/archive/refs/tags/v1.2.5.tar.gz -o /tmp/musl.tar.gz
+          for u in \
+            https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz \
+            https://musl.libc.org/releases/musl-1.2.5.tar.gz; do
+            curl -fsSL --max-time 90 "$u" -o /tmp/musl.tar.gz && break
+          done
           tar -xzf /tmp/musl.tar.gz -C /tmp
           MUSL_SRC=$(tar -tzf /tmp/musl.tar.gz | head -1 | cut -d/ -f1)
           (
