@@ -34,13 +34,25 @@ jobs:
             cc: arm-linux-gnueabihf-gcc
             apt: gcc-arm-linux-gnueabihf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install cross toolchains
         if: matrix.apt != ''
         run: |
           sudo apt-get update
           sudo apt-get install -y ${{ matrix.apt }}
+
+      # Static glibc binaries weigh ~0.8-1.1 MB; static musl gives ~260 KB.
+      # Build musl against the same cross compiler and link through musl-gcc.
+      - name: Build static musl
+        run: |
+          curl -fsSL https://musl.libc.org/releases/musl-1.2.5.tar.gz -o /tmp/musl.tar.gz
+          tar -xzf /tmp/musl.tar.gz -C /tmp
+          (
+            cd /tmp/musl-1.2.5 &&
+            CC='${{ matrix.cc }}' ./configure --prefix="$HOME/musl-root" &&
+            make -j"$(nproc)" install
+          )
 
       - name: Build
         run: |
@@ -50,15 +62,17 @@ jobs:
             armv7-hard-linux) ARCH='-march=armv7-a -mfpu=vfpv3-d16' ;;
             *) ARCH='' ;;
           esac
-          make NAME='${{ matrix.name }}' CC='${{ matrix.cc }}' \
-               ARCH="$ARCH" CFLAGS='-Os -Wall' LDFLAGS='-static -Wl,--gc-sections'
+          make NAME='${{ matrix.name }}' CC="$HOME/musl-root/bin/musl-gcc" \
+               ARCH="$ARCH" CFLAGS='-Os -Wall -Wextra -Wno-clobbered' \
+               LDFLAGS='-static -s -Wl,--gc-sections'
           file bin/warpw-${{ matrix.name }}
+          stat -c '%s bytes' bin/warpw-${{ matrix.name }}
 
       - name: Smoke test (host binary only)
         if: matrix.name == 'x86_64-linux'
         run: ./bin/warpw-x86_64-linux -h
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: warpw-${{ matrix.name }}
           path: bin/warpw-${{ matrix.name }}
@@ -74,7 +88,7 @@ jobs:
           - name: win32
             cc: i686-w64-mingw32-gcc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install mingw-w64
         run: |
@@ -86,7 +100,7 @@ jobs:
           make ${{ matrix.name }} CC='${{ matrix.cc }}'
           file bin/warpw-${{ matrix.name }}.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: warpw-${{ matrix.name }}
           path: bin/warpw-${{ matrix.name }}.exe
@@ -96,9 +110,9 @@ jobs:
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
