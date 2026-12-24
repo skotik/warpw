@@ -27,7 +27,22 @@ LDFLAGS  ?= -static
 ARCH     ?=
 
 INC := -I. -Iarch -I$(SRC) -I$(LWIP)/include -I$(WG)
-COMMON := $(INC) -std=gnu99 -fno-stack-protector -ffunction-sections -fdata-sections -DWARPW_UDP_HOOK=1 -DWARPW_AWG_HOOK=1
+COMMON := $(INC) -std=gnu99 -fno-stack-protector -DWARPW_UDP_HOOK=1 -DWARPW_AWG_HOOK=1
+
+# Per-target section flags.
+#
+# ELF targets: both flags here + '-Wl,--gc-sections' in the CI LDFLAGS prune
+# unused functions/data (that is why the musl binaries are ~150-260 KB).
+#
+# PE (mingw) targets: -ffunction-sections only, NO -fdata-sections. mingw GCC
+# renames every variable's section to '.data$<name>' and, unlike '.bss$<name>',
+# gives it REAL file contents, so every zero-initialized global (the ~1.5 MiB
+# g_sessions[64] pool, lwIP's memp pools, ram_heap, ...) would be written into
+# the .exe as megabytes of zero bytes instead of living in .bss for free.
+# Removing -fdata-sections puts all zero-init arrays back into .bss at zero
+# file cost (verified locally with gcc-mingw-w64 14.2.0).
+SECTS     := -ffunction-sections -fdata-sections
+SECTS_WIN := -ffunction-sections
 
 LIB_C := \
 	$(LWIP)/core/init.c \
@@ -95,7 +110,7 @@ $(OUT)/warpw-$(NAME): $(OBJS) | $(OUT)
 	$(CC) $(LDFLAGS) $(ARCH) $^ -o $@ -lm
 
 %.o: %.c
-	$(CC) $(COMMON) $(CFLAGS) $(ARCH) -c $< -o $@
+	$(CC) $(COMMON) $(SECTS) $(CFLAGS) $(ARCH) -c $< -o $@
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -146,10 +161,10 @@ all-win64: $(OUT)/warpw-win64.exe
 all-win32: $(OUT)/warpw-win32.exe
 
 %.w64.o: %.c
-	$(CC) $(COMMON) -Os -Wall -Wextra -ffunction-sections -fdata-sections -c $< -o $@
+	$(CC) $(COMMON) $(SECTS_WIN) -Os -Wall -Wextra -c $< -o $@
 
 %.w32.o: %.c
-	$(CC) $(COMMON) -Os -Wall -Wextra -ffunction-sections -fdata-sections -c $< -o $@
+	$(CC) $(COMMON) $(SECTS_WIN) -Os -Wall -Wextra -c $< -o $@
 
 clean:
 	rm -rf $(OUT) *.o *.w64.o *.w32.o
