@@ -66,16 +66,16 @@ jobs:
           build_musl arm-linux-gnueabihf-gcc "$HOME/musl-root/arm-hard"
 
       # All targets in one working tree. NOTE: object files land in the tree
-      # root without a NAME suffix, so 'make clean' BEFORE each target is
-      # mandatory — otherwise the next target would link the previous
-      # target's stale objects (the matrix never hit this because every
-      # entry ran on a fresh VM). Cleaning after the last target would
-      # delete the six linux binaries from bin/, hence clean-first order.
+      # root without a NAME suffix, so they MUST be removed before each
+      # target — otherwise the next target would link the previous target's
+      # stale objects (the matrix never hit this because every entry ran on
+      # a fresh VM). Objects only: 'make clean' would also wipe bin/ along
+      # with every binary built so far (it does rm -rf bin *.o ...).
       - name: Build
         run: |
           M="$HOME/musl-root"
           build() { # $1 = name, $2 = CC, $3 = ARCH
-            make clean
+            rm -f -- *.o
             make NAME="$1" CC="$2" ARCH="$3" \
                  CFLAGS='-Os -Wall -Wextra -Wno-clobbered' \
                  LDFLAGS='-static -s -Wl,--gc-sections'
