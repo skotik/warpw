@@ -1,0 +1,37 @@
+# build artifacts
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+bin/
+build/
+dist/
+
+# archives
+*.tar.gz
+*.zip
+
+# editor / OS noise
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# local configs with real credentials - never commit them
+# (example configs live in examples/ and contain placeholder values)
+my-*.conf
+test-*.conf
+*.local.conf
+
+# local probe reports (may contain personal data) - root level only;
+# the sanitized sample in examples/ must stay in the repository
+/warpscout-report*.txt
+/probe-report*.txt
+
+# logs
+*.log
+core
+core.*

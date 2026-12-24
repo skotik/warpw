@@ -1,0 +1,115 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux
+            cc: cc
+            apt: ''
+          - name: i686-linux
+            cc: i686-linux-gnu-gcc
+            apt: gcc-i686-linux-gnu
+          - name: aarch64-linux
+            cc: aarch64-linux-gnu-gcc
+            apt: gcc-aarch64-linux-gnu
+          - name: armv6-soft-linux
+            cc: arm-linux-gnueabi-gcc
+            apt: gcc-arm-linux-gnueabi
+          - name: armv7-soft-linux
+            cc: arm-linux-gnueabi-gcc
+            apt: gcc-arm-linux-gnueabi
+          - name: armv7-hard-linux
+            cc: arm-linux-gnueabihf-gcc
+            apt: gcc-arm-linux-gnueabihf
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchains
+        if: matrix.apt != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt }}
+
+      - name: Build
+        run: |
+          case '${{ matrix.name }}' in
+            armv6-soft-linux) ARCH='-march=armv6 -mfloat-abi=soft' ;;
+            armv7-soft-linux) ARCH='-march=armv7-a -mfloat-abi=soft' ;;
+            armv7-hard-linux) ARCH='-march=armv7-a' ;;
+            *) ARCH='' ;;
+          esac
+          make NAME='${{ matrix.name }}' CC='${{ matrix.cc }}' \
+               ARCH="$ARCH" CFLAGS='-Os -Wall' LDFLAGS='-static -Wl,--gc-sections'
+          file bin/warpw-${{ matrix.name }}
+
+      - name: Smoke test (host binary only)
+        if: matrix.name == 'x86_64-linux'
+        run: ./bin/warpw-x86_64-linux -h
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpw-${{ matrix.name }}
+          path: bin/warpw-${{ matrix.name }}
+
+  build-windows:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win64
+            cc: x86_64-w64-mingw32-gcc
+          - name: win32
+            cc: i686-w64-mingw32-gcc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64
+
+      - name: Build
+        run: |
+          make ${{ matrix.name }} CC='${{ matrix.cc }}'
+          file bin/warpw-${{ matrix.name }}.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpw-${{ matrix.name }}
+          path: bin/warpw-${{ matrix.name }}.exe
+
+  release:
+    needs: [build, build-windows]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p release
+          find artifacts -type f -name 'warpw-*' -exec cp {} release/ \;
+          ( cd release && sha256sum warpw-* > sha256sums.txt && ls -la )
+          gh release create "${{ github.ref_name }}" \
+             --title "warpw ${{ github.ref_name }}" \
+             --generate-notes \
+             release/warpw-* release/sha256sums.txt

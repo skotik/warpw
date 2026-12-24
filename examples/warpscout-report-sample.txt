@@ -1,0 +1,5 @@
+# sample endpoint report (fallback `file`), one ip:port per line;
+# addresses below are documentation ranges (RFC 5737)
+192.0.2.10:2408   163ms   163ms   0%   12.7 Mbps   XX   FRA   Example-am-Main, XX
+198.51.100.9:4500 125ms   120ms   0%   XX   DME   Example, XX
+203.0.113.1:1701  180ms   176ms   0%   3.1 Mbps   XX   AMS   Example, XX
