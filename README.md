@@ -214,14 +214,23 @@ make NAME=x86_64-linux CC=cc CFLAGS="-Os" LDFLAGS="-static"
 ```
 
 The Windows targets default to mingw-w64 but the compiler can be overridden,
-for example with zig (which bundles the mingw CRT and a musl for ARM):
+for example with zig (which bundles the mingw CRT):
 
 ```
 make WINCC64="zig cc -target x86_64-windows-gnu" win64
 make WINCC32="zig cc -target x86-windows-gnu" win32
-make NAME=armv7l CC="zig cc -target arm-linux-musleabi" \
-     CFLAGS="-Os" LDFLAGS="-static -s" all
 ```
+
+**Important: do not build the ARM targets with `zig cc`.** Zig compiles its
+bundled musl (memcpy and other string routines included) with a CPU baseline
+that leaves floating-point/NEON instructions in the binary even for a
+soft-float target. On ARMv7-A devices whose kernel does not expose
+floating-point/NEON to userspace (several Broadcom SDK-based routers do not)
+such a binary dies with `Illegal instruction` at the first string copy. The
+disassembly of a zig-built armv7l binary contains ~2200 FP/NEON instructions,
+while the GCC soft-float build contains none (`readelf -A` shows no FP/NEON
+attributes either). Build ARM targets with a GCC soft-float toolchain as
+shown above.
 
 Binaries are statically linked by default; drop `-static` from `LDFLAGS` for
 a dynamic build.
@@ -254,6 +263,15 @@ The code only needs Linux 2.6.x-era APIs: `epoll` (the old
   resolves `InetPtonA`/`BCryptGenRandom` dynamically.
 - Only TCP inside the tunnel (no UDP ASSOCIATE in SOCKS5), and no SOCKS
   username/password authentication.
+
+## Changes in 1.5.1
+
+- The armv7l binary is produced with a GCC toolchain again (armv7-a,
+  soft-float, static musl). The 1.5.0 armv7l binary was built with
+  `zig cc` and crashed with `Illegal instruction` on ARMv7-A routers whose
+  kernel does not enable floating-point/NEON for userspace - see the build
+  notes above. No functional source changes; 1.5.1 binaries are identical
+  to 1.5.0 in behavior.
 
 ## Changes in 1.5.0
 

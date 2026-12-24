@@ -5,7 +5,7 @@
  *
  * Build/run:  warpw [-x 0|1|2|3] [-d] [-l FILE|syslog] [-m MTU] [-r SEC] [-n] config.conf
  */
-#define WARPW_VERSION "1.5.0"
+#define WARPW_VERSION "1.5.1"
 
 #include "log.h"
 #include "config.h"
