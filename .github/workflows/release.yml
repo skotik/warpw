@@ -47,7 +47,7 @@ jobs:
           case '${{ matrix.name }}' in
             armv6-soft-linux) ARCH='-march=armv6 -mfloat-abi=soft' ;;
             armv7-soft-linux) ARCH='-march=armv7-a -mfloat-abi=soft' ;;
-            armv7-hard-linux) ARCH='-march=armv7-a' ;;
+            armv7-hard-linux) ARCH='-march=armv7-a -mfpu=vfpv3-d16' ;;
             *) ARCH='' ;;
           esac
           make NAME='${{ matrix.name }}' CC='${{ matrix.cc }}' \
