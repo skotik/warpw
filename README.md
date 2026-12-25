@@ -275,7 +275,7 @@ The code only needs Linux 2.6.x-era APIs: `epoll` (the old
 - Only TCP inside the tunnel (no UDP ASSOCIATE in SOCKS5), and no SOCKS
   username/password authentication.
 
-## Changes in 1.6.0
+## Changes in 1.5.2
 
 - DNS cache reworked: one entry per name holds both address families and is
   written whenever at least one family has an answer (the other slot simply
