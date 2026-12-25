@@ -214,8 +214,9 @@ err_t warpw_hook_output(struct netif *netif, struct pbuf *q,
 
 /* Asynchronous DNS through the tunnel. Returns a slot (>=0) or -1.
  * cb may fire synchronously; on session close - tun_dns_cancel(slot).
- * Cancel does not remove the lwIP request but makes a late cb a no-op. */
-static void *dns_cbargs[64][2];
+ * Cancel does not remove the lwIP request but makes a late cb a no-op.
+ * dns_cbargs[slot][2] remembers the queried family for the negative cache. */
+static void *dns_cbargs[64][3];
 
 static void dns_log_name(const char *name)
 {
@@ -227,7 +228,7 @@ static void dns_log_result(const char *name, const ip_addr_t *ip)
 {
     char b[64];
     if (!ip || ip_addr_isany(ip)) {
-        if (g_log_dns) logf_w(LOG_I, "dns: %s -> (failed)", name);
+        logf_w(LOG_D, "dns: %s -> (failed)", name);
         return;
     }
     if (IP_IS_V6(ip)) {
@@ -239,16 +240,20 @@ static void dns_log_result(const char *name, const ip_addr_t *ip)
                  (ntohl(a) >> 24) & 0xff, (ntohl(a) >> 16) & 0xff,
                  (ntohl(a) >> 8) & 0xff, ntohl(a) & 0xff);
     }
-    if (g_log_dns) logf_w(LOG_I, "dns: %s -> %s", name, b);
-    else logf_w(LOG_D, "dns: %s -> %s", name, b);
+    logf_w(LOG_D, "dns: %s -> %s", name, b);
 }
 
 /* ---------------- DNS cache ----------------
- * Small LRU cache above the lwIP resolver. 32 entries (~5 KB) suit a
- * low-RAM device; a hit refreshes the entry's last-access stamp, an
- * overflow reuses the least recently used slot. Expiry uses the real
- * TTL from the DNS reply (when one came through), capped to keep sites
- * that rotate their addresses reasonably fresh. */
+ * One entry per name holds BOTH address families plus a "this family was
+ * queried and has no record" flag (negative cache). The entry is written
+ * whenever at least one family has an answer; the other slot simply stays
+ * empty. This kills the repeated doomed queries for single-family names
+ * (an AAAA-only name no longer triggers an A query on every connection).
+ * The recorded order (first6) says which family to try first on the next
+ * connect: Happy Eyeballs records the family that won the last race,
+ * -46/-64 keep the option-fixed order on the session side. Expiry honors
+ * the real TTL from the DNS reply (capped); negative results are kept for
+ * a fixed short time. 32 entries (~7 KB), LRU. */
 extern void warpw_dns_forget(const char *name, u8_t addrtype); /* dns.c patch */
 extern u32_t warpw_dns_name_ttl(const char *name, u8_t addrtype);
 
@@ -256,29 +261,28 @@ extern u32_t warpw_dns_name_ttl(const char *name, u8_t addrtype);
 #define DNS_CACHE_NAMELEN  128   /* longer names simply bypass the cache */
 #define DNS_CACHE_TTL_MAX  300   /* seconds, cap of the reply TTL */
 #define DNS_CACHE_TTL_DEF  60    /* when the reply carried no usable TTL */
+#define DNS_CACHE_NEG_TTL  60    /* "queried, no record" lifetime */
 
 struct dns_cache_entry {
     char      name[DNS_CACHE_NAMELEN];
-    ip_addr_t ip;
-    uint32_t  expires_ms;    /* absolute sys_now() expiry */
-    uint32_t  last_ms;       /* last access, LRU stamp */
+    ip_addr_t ip4;               /* valid when have4 */
+    ip_addr_t ip6;               /* valid when have6 */
+    uint8_t   have4, have6;      /* 1 = address known for the family */
+    uint8_t   neg4, neg6;        /* 1 = queried, no record */
+    uint8_t   first6;            /* recorded order: 1 = IPv6 tried first */
+    uint32_t  expires_ms;        /* absolute sys_now() expiry */
+    uint32_t  last_ms;           /* last access, LRU stamp */
     uint8_t   used;
 };
 static struct dns_cache_entry dns_cache[DNS_CACHE_SIZE];
 
-static uint8_t dns_addrtype_of(const ip_addr_t *ip)
-{
-    return (uint8_t)(IP_IS_V6(ip) ? LWIP_DNS_ADDRTYPE_IPV6 : LWIP_DNS_ADDRTYPE_IPV4);
-}
-
-static struct dns_cache_entry *dns_cache_lookup(const char *name, uint8_t addrtype)
+static struct dns_cache_entry *dns_cache_find(const char *name)
 {
     uint32_t now = sys_now();
     for (int i = 0; i < DNS_CACHE_SIZE; i++) {
         struct dns_cache_entry *e = &dns_cache[i];
         if (!e->used) continue;
         if (strcasecmp(e->name, name)) continue;
-        if (dns_addrtype_of(&e->ip) != addrtype) continue;
         if ((int32_t)(now - e->expires_ms) >= 0) {
             e->used = 0;    /* expired - drop lazily */
             continue;
@@ -289,53 +293,133 @@ static struct dns_cache_entry *dns_cache_lookup(const char *name, uint8_t addrty
     return NULL;
 }
 
-static void dns_cache_store(const char *name, const ip_addr_t *ip)
+/* Probe one family without any query: 0 = unknown (query needed),
+ * 1 = usable address copied to *out, 2 = known empty (negative cache). */
+static int dns_cache_probe(const char *name, int v6, ip_addr_t *out)
 {
-    if (!name || !ip || ip_addr_isany(ip)) return;
-    if (strlen(name) >= DNS_CACHE_NAMELEN) return;
+    struct dns_cache_entry *e = dns_cache_find(name);
+    if (!e) return 0;
+    if (v6) {
+        if (e->have6) { ip_addr_copy(*out, e->ip6); return 1; }
+        if (e->neg6) return 2;
+    } else {
+        if (e->have4) { ip_addr_copy(*out, e->ip4); return 1; }
+        if (e->neg4) return 2;
+    }
+    return 0;
+}
+
+/* Find the entry slot for name: the existing one, else a free slot,
+ * else evict the least recently used one. */
+static struct dns_cache_entry *dns_cache_slot(const char *name)
+{
     uint32_t now = sys_now();
-    uint8_t addrtype = dns_addrtype_of(ip);
-
-    uint32_t ttl = warpw_dns_name_ttl(name, addrtype); /* seconds, from the reply */
-    if (ttl < 10) ttl = DNS_CACHE_TTL_DEF;
-    if (ttl > DNS_CACHE_TTL_MAX) ttl = DNS_CACHE_TTL_MAX;
-
-    /* reuse the entry for the same name+family, else a free slot, else LRU */
+    struct dns_cache_entry *e = dns_cache_find(name);
+    if (e) return e;
     int victim = -1;
     for (int i = 0; i < DNS_CACHE_SIZE; i++) {
-        struct dns_cache_entry *e = &dns_cache[i];
-        if (e->used && !strcasecmp(e->name, name) && dns_addrtype_of(&e->ip) == addrtype) {
-            victim = i;
-            break;
-        }
+        if (!dns_cache[i].used) { victim = i; break; }
     }
     if (victim < 0) {
         uint32_t max_age = 0;
         for (int i = 0; i < DNS_CACHE_SIZE; i++) {
-            struct dns_cache_entry *e = &dns_cache[i];
-            if (!e->used) { victim = i; break; }
-            uint32_t age = (uint32_t)(now - e->last_ms);
+            uint32_t age = (uint32_t)(now - dns_cache[i].last_ms);
             if (victim < 0 || age >= max_age) { max_age = age; victim = i; }
         }
     }
-    if (victim < 0) return;
-    struct dns_cache_entry *e = &dns_cache[victim];
+    if (victim < 0) return NULL;
+    e = &dns_cache[victim];
+    memset(e, 0, sizeof(*e));
     snprintf(e->name, sizeof(e->name), "%s", name);
-    ip_addr_copy(e->ip, *ip);
-    e->expires_ms = now + ttl * 1000u;
-    e->last_ms = now;
     e->used = 1;
+    e->last_ms = now;
+    return e;
 }
 
+/* Remaining TTL (seconds) of the fresh reply for one family */
+static uint32_t dns_cache_ttl_of(const char *name, int v6)
+{
+    uint8_t addrtype = v6 ? LWIP_DNS_ADDRTYPE_IPV6 : LWIP_DNS_ADDRTYPE_IPV4;
+    uint32_t ttl = warpw_dns_name_ttl(name, addrtype);
+    if (ttl < 10) ttl = DNS_CACHE_TTL_DEF;
+    if (ttl > DNS_CACHE_TTL_MAX) ttl = DNS_CACHE_TTL_MAX;
+    return ttl;
+}
+
+/* Store a fresh address from a real reply (one family; the other keeps
+ * its state). A fresh answer clears an older negative flag. */
+static void dns_cache_store(const char *name, const ip_addr_t *ip)
+{
+    if (!name || !ip || ip_addr_isany(ip)) return;
+    if (strlen(name) >= DNS_CACHE_NAMELEN) return;
+    int v6 = IP_IS_V6(ip) ? 1 : 0;
+    struct dns_cache_entry *e = dns_cache_slot(name);
+    if (!e) return;
+    if (v6) {
+        ip_addr_copy(e->ip6, *ip);
+        e->have6 = 1;
+        e->neg6 = 0;
+    } else {
+        ip_addr_copy(e->ip4, *ip);
+        e->have4 = 1;
+        e->neg4 = 0;
+    }
+    e->expires_ms = sys_now() + dns_cache_ttl_of(name, v6) * 1000u;
+    e->last_ms = sys_now();
+}
+
+/* Record "queried, no record" so the next lookups skip the family without
+ * a query and without waiting for the answer. */
+static void dns_cache_store_neg(const char *name, int v6)
+{
+    if (!name || strlen(name) >= DNS_CACHE_NAMELEN) return;
+    struct dns_cache_entry *e = dns_cache_slot(name);
+    if (!e) return;
+    if (v6) {
+        e->have6 = 0;
+        e->neg6 = 1;
+    } else {
+        e->have4 = 0;
+        e->neg4 = 1;
+    }
+    e->expires_ms = sys_now() + DNS_CACHE_NEG_TTL * 1000u;
+    e->last_ms = sys_now();
+}
+
+/* Recorded try-order for dual-family connects: 4, 6, or 0 = no record */
+int tun_dns_order(const char *name)
+{
+    if (!name) return 0;
+    struct dns_cache_entry *e = dns_cache_find(name);
+    if (!e) return 0;
+    return e->first6 ? 6 : 4;
+}
+
+/* Record the family that won the connect race (Happy Eyeballs); the next
+ * cached lookups try it first. No-op when the name is not cached. */
+void tun_dns_set_order(const char *name, int first_family)
+{
+    if (!name) return;
+    struct dns_cache_entry *e = dns_cache_find(name);
+    if (!e) return;
+    e->first6 = (first_family == 6) ? 1 : 0;
+}
+
+/* lwIP resolver callback: log, cache the answer (or record the negative
+ * result), pass it to the user callback. */
 static void dns_addr_cb(const char *name, const ip_addr_t *ipaddr, void *callback_arg)
 {
     void **args = (void **)callback_arg;
     void (*user_cb)(const char *, void *, void *) = args[0];
     void *user_arg = args[1];
+    int v6 = (int)(uintptr_t)args[2];   /* family of the query */
     if (!user_cb) return; /* cancelled */
     args[0] = NULL;       /* one-shot */
     dns_log_result(name, ipaddr);
-    dns_cache_store(name, ipaddr);
+    if (ipaddr && !ip_addr_isany(ipaddr))
+        dns_cache_store(name, ipaddr);
+    else
+        dns_cache_store_neg(name, v6);
     user_cb(name, (void *)ipaddr, user_arg);
 }
 
@@ -355,6 +439,7 @@ int tun_resolve_family(const char *name, int want_v6,
                        void (*cb)(const char *name, void *ipaddr_void, void *arg), void *arg)
 {
     ip_addr_t addr;
+    memset(&addr, 0, sizeof(addr));
     int slot = -1;
     for (int i = 0; i < 64; i++) {
         if (dns_cbargs[i][0] == NULL) { slot = i; break; }
@@ -362,27 +447,31 @@ int tun_resolve_family(const char *name, int want_v6,
     if (slot < 0) return -1;
     dns_cbargs[slot][0] = (void *)cb;
     dns_cbargs[slot][1] = arg;
+    dns_cbargs[slot][2] = (void *)(uintptr_t)(want_v6 ? 1 : 0);
 
-    uint8_t addrtype = want_v6 ? LWIP_DNS_ADDRTYPE_IPV6 : LWIP_DNS_ADDRTYPE_IPV4;
-
-    /* fresh answers go to the network only when the in-memory cache misses */
-    struct dns_cache_entry *ce = dns_cache_lookup(name, addrtype);
-    if (ce) {
-        ip_addr_copy(addr, ce->ip);
+    /* the per-name cache answers without a query when the family is known
+     * (1) or known to have no record (2) */
+    int pr = dns_cache_probe(name, want_v6, &addr);
+    if (pr) {
         dns_cbargs[slot][0] = NULL; /* cb fires now; late cancel = no-op */
-        dns_log_result(name, &addr);
-        cb(name, (void *)&addr, arg);
-        return slot;
+        if (pr == 1)
+            dns_log_result(name, &addr);
+        else
+            logf_w(LOG_D, "dns: %s -> (no record, cached)", name);
+        cb(name, pr == 1 ? (void *)&addr : NULL, arg);
+        return slot | WARPW_DNS_FIRED;
     }
 
     dns_log_name(name);
-    err_t err = dns_gethostbyname_addrtype(name, &addr, dns_addr_cb, dns_cbargs[slot], addrtype);
+    err_t err = dns_gethostbyname_addrtype(name, &addr, dns_addr_cb, dns_cbargs[slot],
+                                           want_v6 ? LWIP_DNS_ADDRTYPE_IPV6
+                                                   : LWIP_DNS_ADDRTYPE_IPV4);
     if (err == ERR_OK) {
         dns_cbargs[slot][0] = NULL; /* cb already fired */
         dns_log_result(name, &addr);
         dns_cache_store(name, &addr);
         cb(name, (void *)&addr, arg);
-        return slot;
+        return slot | WARPW_DNS_FIRED;
     }
     if (err == ERR_INPROGRESS) return slot;
     dns_cbargs[slot][0] = NULL;
@@ -477,12 +566,17 @@ static void dns_dual_grace(void *arg)
 static void dns_dual_cb4(const char *name, const ip_addr_t *ipaddr, void *arg)
 {
     struct dns_dual *d = (struct dns_dual *)arg;
-    if (!d->cb || d->fired || d->cancelled) return;
+    if (!d->cb || d->cancelled) return;
+    /* cache the answer even when the session callback has already fired
+     * (grace timer) - it feeds the next connect; name comes from lwIP */
     if (ipaddr && !ip_addr_isany(ipaddr)) {
+        dns_cache_store(name, ipaddr);
+        if (d->fired) return;
         ip_addr_copy(d->r4, *ipaddr);
         d->st4 = 1;
-        dns_cache_store(name, ipaddr);
     } else {
+        dns_cache_store_neg(name, 0);
+        if (d->fired) return;
         d->st4 = 2;
     }
     dns_dual_check(d);
@@ -491,12 +585,15 @@ static void dns_dual_cb4(const char *name, const ip_addr_t *ipaddr, void *arg)
 static void dns_dual_cb6(const char *name, const ip_addr_t *ipaddr, void *arg)
 {
     struct dns_dual *d = (struct dns_dual *)arg;
-    if (!d->cb || d->fired || d->cancelled) return;
+    if (!d->cb || d->cancelled) return;
     if (ipaddr && !ip_addr_isany(ipaddr)) {
+        dns_cache_store(name, ipaddr);
+        if (d->fired) return;
         ip_addr_copy(d->r6, *ipaddr);
         d->st6 = 1;
-        dns_cache_store(name, ipaddr);
     } else {
+        dns_cache_store_neg(name, 1);
+        if (d->fired) return;
         d->st6 = 2;
     }
     dns_dual_check(d);
@@ -516,32 +613,46 @@ int tun_resolve2(const char *name,
     d->arg = arg;
     d->name = name;
 
-    /* in-memory cache: both families may already be known */
-    struct dns_cache_entry *c4 = dns_cache_lookup(name, LWIP_DNS_ADDRTYPE_IPV4);
-    if (c4) { ip_addr_copy(d->r4, c4->ip); d->st4 = 1; }
-    struct dns_cache_entry *c6 = dns_cache_lookup(name, LWIP_DNS_ADDRTYPE_IPV6);
-    if (c6) { ip_addr_copy(d->r6, c6->ip); d->st6 = 1; }
+    /* per-name cache: a family may be known (1), known to have no record
+     * (2 - negative cache, no query for it) or unknown (0 - query it) */
+    int p4 = dns_cache_probe(name, 0, &d->r4);
+    int p6 = dns_cache_probe(name, 1, &d->r6);
+    if (p4 == 1) d->st4 = 1;
+    else if (p4 == 2) d->st4 = 2;
+    if (p6 == 1) d->st6 = 1;
+    else if (p6 == 2) d->st6 = 2;
     if (d->st4 && d->st6) {
-        /* both families served from the cache - fire without logging a query */
+        /* both families settled from the cache - fire without any query */
         dns_dual_fire(d);
-        return (int)(d - dns_duals);
+        return (int)(d - dns_duals) | WARPW_DNS_FIRED;
     }
-    dns_log_name(name);
+    if (!d->st4 || !d->st6)
+        dns_log_name(name);   /* a real resolver query is about to go out */
 
     if (!d->st4) {
         err_t e4 = dns_gethostbyname_addrtype(name, &d->r4, dns_dual_cb4, d,
                                               LWIP_DNS_ADDRTYPE_IPV4);
-        d->st4 = (e4 == ERR_OK) ? 1 : (e4 == ERR_INPROGRESS ? 0 : 2);
+        if (e4 == ERR_OK) {
+            dns_cache_store(name, &d->r4);  /* answered from the lwIP cache */
+            d->st4 = 1;
+        } else {
+            d->st4 = (e4 == ERR_INPROGRESS) ? 0 : 2;
+        }
     }
     if (!d->st6) {
         err_t e6 = dns_gethostbyname_addrtype(name, &d->r6, dns_dual_cb6, d,
                                               LWIP_DNS_ADDRTYPE_IPV6);
-        d->st6 = (e6 == ERR_OK) ? 1 : (e6 == ERR_INPROGRESS ? 0 : 2);
+        if (e6 == ERR_OK) {
+            dns_cache_store(name, &d->r6);  /* answered from the lwIP cache */
+            d->st6 = 1;
+        } else {
+            d->st6 = (e6 == ERR_INPROGRESS) ? 0 : 2;
+        }
     }
     if (d->st4 == 0 || d->st6 == 0)
         sys_timeout(WARPW_HE_DNS_MS, dns_dual_grace, d);
     dns_dual_check(d);
-    return (int)(d - dns_duals);
+    return (int)(d - dns_duals) | (d->fired ? WARPW_DNS_FIRED : 0);
 }
 
 void tun_dns_cancel2(int slot)

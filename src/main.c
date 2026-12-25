@@ -5,7 +5,7 @@
  *
  * Build/run:  warpw [-x 0|1|2|3] [-d] [-l FILE|syslog] [-m MTU] [-r SEC] [-n] config.conf
  */
-#define WARPW_VERSION "1.5.1"
+#define WARPW_VERSION "1.6.0"
 
 #include "log.h"
 #include "config.h"
@@ -66,14 +66,13 @@ static void usage(const char *argv0)
             "             for SEC seconds; each event also counts as a server\n"
             "             failure for [fallback], so after several events within\n"
             "             the window the next endpoint is used\n"
-            "  -4         destinations: IPv4 only\n"
-            "  -6         destinations: IPv6 only\n"
-            "  -46        destinations: IPv4 first, IPv6 fallback\n"
-            "  -64        destinations: IPv6 first, IPv4 fallback\n"
-            "             (default is Happy Eyeballs RFC 8305: query A and AAAA\n"
-            "             at the same time, connect over IPv6, and also start\n"
-            "             IPv4 in parallel after %d ms if IPv6 has not connected\n"
-            "             yet - first established connection wins)\n"
+            "  -ipv N     destination address family: 0 = auto (default),\n"
+            "             4 = IPv4 only, 6 = IPv6 only, 46 = IPv4 first with\n"
+            "             IPv6 fallback, 64 = IPv6 first with IPv4 fallback.\n"
+            "             Auto is Happy Eyeballs RFC 8305: query A and AAAA at\n"
+            "             the same time, connect over the family that won last\n"
+            "             time (IPv6 first), and also start the other family in\n"
+            "             parallel after %d ms - first established connection wins\n"
             "  -n         log DNS names being resolved (debugging aid)\n"
             "  -h         this help\n",
             argv0, WARPW_DEFAULT_MTU, WARPW_MAX_MTU, WARPW_HE_DELAY_MS);
@@ -134,14 +133,25 @@ int main(int argc, char **argv)
             g_stall_ms = (uint32_t)sec * 1000u;
         } else if (!strcmp(argv[i], "-n")) {
             g_log_dns = 1;
-        } else if (!strcmp(argv[i], "-4")) {
-            g_af_mode = WARPW_AF_4;
-        } else if (!strcmp(argv[i], "-6")) {
-            g_af_mode = WARPW_AF_6;
-        } else if (!strcmp(argv[i], "-46")) {
-            g_af_mode = WARPW_AF_46;
-        } else if (!strcmp(argv[i], "-64")) {
-            g_af_mode = WARPW_AF_64;
+        } else if (!strcmp(argv[i], "-ipv") && i + 1 < argc) {
+            /* destination address family: 0 = auto (Happy Eyeballs, the
+             * default), 4, 6, 46, 64 */
+            int n = atoi(argv[++i]);
+            switch (n) {
+                case 4:  g_af_mode = WARPW_AF_4;  break;
+                case 6:  g_af_mode = WARPW_AF_6;  break;
+                case 46: g_af_mode = WARPW_AF_46; break;
+                case 64: g_af_mode = WARPW_AF_64; break;
+                case 0:  g_af_mode = WARPW_AF_HE; break;
+                default:
+                    fprintf(stderr, "warpw: -ipv: expected 0, 4, 6, 46 or 64\n");
+                    usage(argv[0]);
+                    return 1;
+            }
+        } else if (!strcmp(argv[i], "-ipv")) {
+            fprintf(stderr, "warpw: -ipv requires a value (0, 4, 6, 46 or 64)\n");
+            usage(argv[0]);
+            return 1;
         } else if (!strcmp(argv[i], "-d")) {
             want_daemon = 1;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -228,8 +238,9 @@ int main(int argc, char **argv)
             logf_w(LOG_I, "address family: IPv6 first, IPv4 fallback");
             break;
         default:
-            logf_w(LOG_I, "address family: Happy Eyeballs (IPv6 preferred, "
-                          "IPv4 after %d ms)", WARPW_HE_DELAY_MS);
+            logf_w(LOG_I, "address family: Happy Eyeballs (auto: the family "
+                          "that won last time first, the second one joins "
+                          "after %d ms)", WARPW_HE_DELAY_MS);
             break;
     }
 

@@ -589,8 +589,10 @@ int cfg_parse_report(const char *path, int speed_only, struct ep_list *out)
     fclose(f);
 
     if (speed_only && out->n == 0) {
-        /* all lines lack speed - retry without the speed filter */
+        /* all lines lack speed - retry without the speed filter;
+         * free the first list first (the retry starts over with its own) */
         logf_w(LOG_I, "no endpoints with speed in '%s', retrying without speed filter", path);
+        cfg_free_ep_list(out);
         return cfg_parse_report(path, 0, out);
     }
     logf_w(LOG_I, "fallback file '%s': %d endpoints (%d with speed)", path, out->n, with_speed);

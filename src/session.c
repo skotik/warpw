@@ -251,9 +251,9 @@ static void pcb_err(void *arg, err_t err)
     /* lwIP already destroyed the pcb */
     if (at->role == 2) {
         s->pcb2 = NULL;
-        /* HE: the parallel IPv4 attempt has already been tried - do not
-         * start it a second time when the IPv6 attempt dies later */
-        if (g_af_mode == WARPW_AF_HE && at->fam == 4)
+        /* HE: the parallel second-family attempt has already been tried -
+         * do not start it a second time when the primary attempt dies later */
+        if (g_af_mode == WARPW_AF_HE)
             s->af_fell_back = 1;
     } else {
         s->pcb = NULL;
@@ -335,7 +335,8 @@ static int target_tcp_connect(struct session *s, int use_v6, int role)
         /* instant failure (ERR_RTE: the family has no route inside the
          * tunnel) - move on to the other family right away */
         int fb_ok = role == 1 && !s->have_dst_ip && !s->af_fell_back &&
-                   ((g_af_mode == WARPW_AF_HE && use_v6 && s->have_dst4) ||
+                   ((g_af_mode == WARPW_AF_HE &&
+                     (use_v6 ? s->have_dst4 : s->have_dst6)) ||
                     (g_af_mode == WARPW_AF_46 && !use_v6) ||
                     (g_af_mode == WARPW_AF_64 && use_v6));
         pcb_detach_abort(pcb);
@@ -379,12 +380,17 @@ static int target_failover(struct session *s)
         if (s->af_primary != 6) return 0;
         want_v6 = 0;
     } else if (mode == WARPW_AF_HE) {
-        if (s->af_primary != 6 || !s->have_dst4) return 0;
-        logf_w(LOG_I, "happy eyeballs: IPv6 unreachable, switching to IPv4 fd=%d", s->fd);
+        /* the primary attempt died before the race started - try the other
+         * family right away (either direction: the recorded cache order
+         * may prefer IPv4) */
+        if (s->af_primary == 6 && !s->have_dst4) return 0;
+        if (s->af_primary == 4 && !s->have_dst6) return 0;
+        logf_w(LOG_I, "happy eyeballs: IPv%d unreachable, switching to IPv%d fd=%d",
+               s->af_primary, s->af_primary == 6 ? 4 : 6, s->fd);
         s->af_fell_back = 1;
-        return target_tcp_connect(s, 0, 1) == 0 ? 1 : 0;
+        return target_tcp_connect(s, s->af_primary == 4, 1) == 0 ? 1 : 0;
     } else {
-        return 0; /* -4 / -6: no fallback */
+        return 0; /* -ipv 4 / -ipv 6: no fallback */
     }
 
     s->af_fell_back = 1;
@@ -392,11 +398,16 @@ static int target_failover(struct session *s)
            mode == WARPW_AF_46 ? "af 46" : "af 64",
            mode == WARPW_AF_46 ? "IPv4" : "IPv6",
            mode == WARPW_AF_46 ? "IPv6" : "IPv4", s->fd);
-    s->dns_slot = tun_resolve_family(s->host, want_v6, target_resolve_cb, s);
-    if (s->dns_slot < 0)
+    int r = tun_resolve_family(s->host, want_v6, target_resolve_cb, s);
+    if (r < 0)
         return 0;
-    s->state = SS_RESOLVING;
-    s->wait_since = now_ms();
+    if (!(r & WARPW_DNS_FIRED)) {
+        /* pending resolve: cancelable slot + fresh RESOLVING window;
+         * a synchronous (cache) fire already owns the state */
+        s->dns_slot = r;
+        s->state = SS_RESOLVING;
+        s->wait_since = now_ms();
+    }
     return 1;
 }
 
@@ -429,7 +440,9 @@ static void target_resolve_cb(const char *name, void *ipaddr_void, void *arg)
     target_tcp_connect(s, s->dst_is_v6, 1);
 }
 
-/* Happy Eyeballs: both families resolved - race them (IPv6 preferred) */
+/* Happy Eyeballs: both families resolved - race them. The try-order comes
+ * from the DNS cache (the family that won the last connect race; IPv6
+ * first until a winner is recorded). */
 static void target_resolve2_cb(const char *name, const void *v4, const void *v6, void *arg)
 {
     struct session *s = (struct session *)arg;
@@ -449,7 +462,8 @@ static void target_resolve2_cb(const char *name, const void *v4, const void *v6,
         sess_kill(s, "dns resolve failed", 0);
         return;
     }
-    if (s->have_dst6) {
+    int pref6 = !s->have_dst4 || (s->have_dst6 && tun_dns_order(s->host) != 4);
+    if (pref6) {
         s->dst_is_v6 = 1;
         if (s->have_dst4)
             s->hb_deadline = now_ms() + WARPW_HE_DELAY_MS;
@@ -457,6 +471,8 @@ static void target_resolve2_cb(const char *name, const void *v4, const void *v6,
         return;
     }
     s->dst_is_v6 = 0;
+    if (s->have_dst6)
+        s->hb_deadline = now_ms() + WARPW_HE_DELAY_MS;
     target_tcp_connect(s, 0, 1);
 }
 
@@ -467,25 +483,35 @@ static int target_start(struct session *s)
 
     int mode = g_af_mode;
     if (mode == WARPW_AF_HE) {
-        s->dns_slot2 = tun_resolve2(s->host, target_resolve2_cb, s);
-        if (s->dns_slot2 < 0) {
+        int r = tun_resolve2(s->host, target_resolve2_cb, s);
+        if (r < 0) {
             proto_fail_reply(s, 1);
             sess_kill(s, "resolve slot exhausted", 0);
             return -1;
         }
-        s->state = SS_RESOLVING;
-        s->wait_since = now_ms();
+        if (!(r & WARPW_DNS_FIRED) && !s->closing) {
+            /* pending resolve: cancelable slot + RESOLVING window. A
+             * synchronous (cache) fire already started the connect or
+             * killed the session - do not rewind the state (it used to
+             * strand the 250 ms second-family attempt on cache hits). */
+            s->dns_slot2 = r;
+            s->state = SS_RESOLVING;
+            s->wait_since = now_ms();
+        }
         return 0;
     }
     int want_v6 = (mode == WARPW_AF_6 || mode == WARPW_AF_64);
-    s->dns_slot = tun_resolve_family(s->host, want_v6, target_resolve_cb, s);
-    if (s->dns_slot < 0) {
+    int r = tun_resolve_family(s->host, want_v6, target_resolve_cb, s);
+    if (r < 0) {
         proto_fail_reply(s, 1);
         sess_kill(s, "resolve slot exhausted", 0);
         return -1;
     }
-    s->state = SS_RESOLVING;
-    s->wait_since = now_ms();
+    if (!(r & WARPW_DNS_FIRED) && !s->closing) {
+        s->dns_slot = r;
+        s->state = SS_RESOLVING;
+        s->wait_since = now_ms();
+    }
     return 0;
 }
 
@@ -1086,6 +1112,8 @@ static err_t pcb_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
     s->state = SS_TUNNEL;
     s->last_activity = now_ms();
     logf_w(LOG_D, "connected fd=%d -> %s:%u (v%d)", s->fd, s->host, s->port, at->fam);
+    if (!s->have_dst_ip)
+        tun_dns_set_order(s->host, at->fam); /* remember the winning family */
     proto_success_reply(s);
 
     /* http tail (body / rebuilt head) from inbuf */
@@ -1131,13 +1159,16 @@ void sess_sweep(uint32_t now)
             case SS_CONNECTING:
                 /* site connect timeouts say nothing about the WG server
                  * health (the site itself may be down) - not counted */
-                if (g_af_mode == WARPW_AF_HE && !s->hb_second && s->have_dst4 &&
+                if (g_af_mode == WARPW_AF_HE && !s->hb_second &&
+                    ((s->af_primary == 6 && s->have_dst4) ||
+                     (s->af_primary == 4 && s->have_dst6)) &&
                     (int32_t)(now - s->hb_deadline) >= 0) {
                     /* RFC 8305: the preferred family had its head start -
-                     * start the IPv4 attempt in parallel */
+                     * start the second-family attempt in parallel */
                     s->hb_second = 1;
-                    logf_w(LOG_D, "happy eyeballs: starting IPv4 attempt fd=%d", s->fd);
-                    target_tcp_connect(s, 0, 2);
+                    logf_w(LOG_D, "happy eyeballs: starting IPv%d attempt fd=%d",
+                           s->af_primary == 6 ? 4 : 6, s->fd);
+                    target_tcp_connect(s, s->af_primary == 6 ? 0 : 1, 2);
                     if (!s->used || s->closing) continue;
                 }
                 if (now - s->wait_since > WARPW_CONN_WAIT_MS) {

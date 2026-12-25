@@ -20,11 +20,19 @@ void tun_udp_readable(void);
 /* Tunnel is up (valid WG session)? */
 int  tun_up(void);
 
+/* tun_resolve*() return value: a slot (>= 0) with WARPW_DNS_FIRED ORed in
+ * when the user callback has already fired synchronously (cache hit).
+ * A FIRED slot is consumed - the caller must NOT store it in the session
+ * (stale slot ids could later cancel an unrelated request) and must NOT
+ * rewind the session state. Only a FIRE-free slot is pending and cancelable
+ * with tun_dns_cancel()/tun_dns_cancel2(). */
+#define WARPW_DNS_FIRED 0x10000
+
 /* Asynchronous DNS through the tunnel, single address family.
  * want_v6: 0 = A records, 1 = AAAA records. Returns a slot (>=0) or -1.
  * cb may be called synchronously (ipaddr_void points to an ip_addr_t valid
  * only inside cb; NULL ipaddr = family absent or resolver failure).
- * On session close always tun_dns_cancel(slot). */
+ * On session close always tun_dns_cancel(slot) for a pending slot. */
 int  tun_resolve_family(const char *name, int want_v6,
                         void (*cb)(const char *name, void *ipaddr_void, void *arg), void *arg);
 void tun_dns_cancel(int slot);
@@ -38,6 +46,13 @@ int  tun_resolve2(const char *name,
                   void (*cb)(const char *name, const void *v4, const void *v6, void *arg),
                   void *arg);
 void tun_dns_cancel2(int slot);
+
+/* Recorded try-order for dual-family connects (per name): 4 or 6,
+ * 0 = no record. Happy Eyeballs records the family that won the last
+ * connect race (IPv6 first until a winner is recorded); -46/-64 keep
+ * their option-fixed order on the session side. */
+int  tun_dns_order(const char *name);
+void tun_dns_set_order(const char *name, int first_family);
 
 /* Liveness probe resolve (fallback): always a real DNS query through the
  * tunnel - both the warpw cache and the lwIP resolver cache are bypassed,

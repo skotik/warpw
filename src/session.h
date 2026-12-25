@@ -18,7 +18,7 @@
 
 enum sproto { SP_SOCKS5, SP_HTTP };
 
-/* Destination address family selection (-4/-6/-46/-64; default = HE) */
+/* Destination address family selection (-ipv; default = HE) */
 enum af_mode {
     WARPW_AF_HE,       /* Happy Eyeballs RFC 8305: dual resolve, try IPv6,
                         * after WARPW_HE_DELAY_MS also try IPv4 in parallel,

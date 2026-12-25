@@ -42,9 +42,16 @@ event loop.
   the keepalive timer - WG keepalives get no answers from the server, so a
   DNS answer is the only cheap proof that the tunnel path still works; the
   keepalives themselves keep flowing to hold the NAT/route state.
-- Small in-memory DNS cache (32 entries, LRU, real TTLs from the replies
-  capped at 300 s): repeated connects to the same sites do not re-query the
-  resolver.
+- Small in-memory DNS cache (32 entries per name, LRU, real TTLs from the
+  replies capped at 300 s): each entry holds both address families and is
+  written whenever at least one family has an answer; a family that was
+  queried and has no record is remembered briefly (negative cache), so
+  single-family names do not trigger a doomed query for the other family
+  on every connection. Repeated connects to the same sites proceed without
+  re-querying the resolver and without waiting for DNS. The cached
+  addresses are tried in a recorded order: Happy Eyeballs remembers the
+  family that won the last connect race (IPv6 first until a winner is
+  recorded), `-ipv 46`/`-ipv 64` keep the option-fixed order.
 - Channel stability mode (`-r SEC`, no default): if a connection stops making
   progress for SEC seconds, the tunnel session is re-established on the same
   endpoint with a fresh UDP socket; each event also counts as a server
@@ -54,14 +61,16 @@ event loop.
   (`-x 0|1|2|3`; level 3 = trace with per-packet tunnel tx/rx records -
   handshakes, keepalives and rekeys stay in debug, session kills moved from
   info to debug, tunnel connect/reconnect moved from debug to info).
-- Destination address family selection (`-4`, `-6`, `-46`, `-64`); the default
-  is Happy Eyeballs (RFC 8305): A and AAAA are queried simultaneously, the
-  connection attempt to the IPv6 address starts immediately, an IPv4 attempt
-  joins 250 ms later if IPv6 has not connected yet, and the first established
-  connection wins. `-4`/`-6` restrict the family, `-46`/`-64` set a strict
-  preference with fallback to the other family when the preferred one fails
-  to resolve or connect. Literal addresses from the client (SOCKS ATYP=1/4,
-  `CONNECT [v6]:port`) are always connected as requested.
+- Destination address family selection (`-ipv N`): `0` = auto (default),
+  `4`/`6` restrict the family, `46`/`64` set a strict preference with
+  fallback to the other family when the preferred one fails to resolve or
+  connect. Auto is Happy Eyeballs (RFC 8305): A and AAAA are queried
+  simultaneously, the connection to the recorded preferred family starts
+  immediately, the other family joins 250 ms later if the first has not
+  connected yet, and the first established connection wins (its family is
+  remembered as the preferred one for the next connects). Literal addresses
+  from the client (SOCKS ATYP=1/4, `CONNECT [v6]:port`) are always
+  connected as requested.
 - Windows builds (win32/win64): the POSIX calls are remapped through macros,
   nothing extra is compiled into the Linux binaries.
 
@@ -170,15 +179,17 @@ warpw [options] <config.conf>
              for SEC seconds; each event also counts as a server
              failure for [fallback], so after several events within
              the window the next endpoint is used
-  -4         destinations: IPv4 only
-  -6         destinations: IPv6 only
-  -46        destinations: IPv4 first, IPv6 fallback
-  -64        destinations: IPv6 first, IPv4 fallback
-             (default is Happy Eyeballs RFC 8305: query A and AAAA
-             at the same time, connect over IPv6, and also start
-             IPv4 in parallel after 250 ms if IPv6 has not connected
-             yet - first established connection wins)
-  -n         log DNS names being resolved (debugging aid)
+  -ipv N     destination address family: 0 = auto (default),
+             4 = IPv4 only, 6 = IPv6 only, 46 = IPv4 first with
+             IPv6 fallback, 64 = IPv6 first with IPv4 fallback.
+             Auto is Happy Eyeballs RFC 8305: query A and AAAA at
+             the same time, connect over the family that won last
+             time (IPv6 first), and also start the other family in
+             parallel after 250 ms - first established connection wins
+  -n         log DNS names being resolved (debugging aid; with -n the
+             "dns: resolving NAME" lines stay at info level and mark
+             real resolver queries, i.e. cache misses; the result
+             records are always debug)
   -h         this help
 ```
 
@@ -263,6 +274,42 @@ The code only needs Linux 2.6.x-era APIs: `epoll` (the old
   resolves `InetPtonA`/`BCryptGenRandom` dynamically.
 - Only TCP inside the tunnel (no UDP ASSOCIATE in SOCKS5), and no SOCKS
   username/password authentication.
+
+## Changes in 1.6.0
+
+- DNS cache reworked: one entry per name holds both address families and is
+  written whenever at least one family has an answer (the other slot simply
+  stays empty). A family that was queried and has no record is remembered
+  for 60 s (negative cache): a name like `ipv6.icanhazip.com` (AAAA only)
+  no longer triggers a doomed A query on every connection - the repeated
+  `dns: resolving ...` + `-> (failed)` pair and the wait for it disappear.
+  Expiry still honors the real reply TTL (capped at 300 s); answers served
+  from the lwIP resolver cache now populate the warpw cache as well, and a
+  late answer that arrives after the Happy Eyeballs grace timer fired is
+  cached too instead of being dropped.
+- The cached addresses are tried in a recorded order. Happy Eyeballs
+  records per name the family that won the last connect race (IPv6 first
+  until the first winner is recorded); `-ipv 46`/`-ipv 64` keep the
+  option-fixed order. The winner is recorded on every successful tunnel
+  connect, so after a switch to IPv4 the next connects try IPv4 first.
+- Address family options merged: `-4`, `-6`, `-46`, `-64` are replaced by
+  a single `-ipv N` (0 = auto / Happy Eyeballs, 4, 6, 46, 64). The default
+  is unchanged.
+- DNS result records (`dns: NAME -> ADDRESS`, `-> (failed)`) moved from
+  info to debug; with `-n` only the `dns: resolving NAME` lines (real
+  resolver queries, i.e. cache misses) stay at info.
+- Happy Eyeballs fixed for cached names: a fully cached dual resolve fired
+  the session callback synchronously and target_start then rewound the
+  session state to RESOLVING, so the 250 ms parallel second-family attempt
+  never started for cache hits, and the session carried a stale resolve
+  slot that could later cancel an unrelated request. Resolve calls now
+  report a synchronous fire explicitly (WARPW_DNS_FIRED); the cancelable
+  slot and the RESOLVING state are only set for a really pending resolve,
+  and the second-family direction is symmetric (the recorded order may
+  prefer IPv4).
+- One-time ~50 KB memory leak in the fallback report loader fixed: when
+  `speed_only` was set and no line carried a speed, the retry lost the
+  first parsed endpoint list.
 
 ## Changes in 1.5.1
 
