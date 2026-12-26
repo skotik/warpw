@@ -1,7 +1,15 @@
 /* Session pool: SOCKS4/4a/5 and HTTP <-> lwIP pcb. Rules (stability first):
- *  - static pool (64), no malloc/free at runtime;
+ *  - static pool of sessions; the only dynamic allocation is the tunnel->
+ *    client staging buffer (TCP_WND bytes, lazily malloc'd per active
+ *    session, freed in sess_destroy);
  *  - symmetric shutdown (client_fd <-> pcb, flags tun_fin/cli_fin/closing);
- *  - pbuf is always consumed (TCP_WND=2*MSS < session buffer) and freed;
+ *  - tunnel->client data: lwIP delivers pbuf chains into a per-session
+ *    queue (pbuf_cat); a chain is consumed only when the staging buffer
+ *    has room, and tcp_recved() is credited exactly then - while the
+ *    client is slow the advertised window stays closed, so the queue is
+ *    bounded by one window; every pbuf is freed exactly once (on
+ *    consumption, on session destroy, or by the early-return guards in
+ *    pcb_recv);
  *  - backpressure: tcp_sndbuf < 2*MSS -> EPOLLIN removed, resume in tcp_sent;
  *  - tcp_poll + last_activity: kill half-stuck sessions;
  *  - pending_ack: bytes queued to the pcb but not sent/acked - used by the
@@ -27,6 +35,7 @@
 #include <string.h>
 
 #include "lwip/tcp.h"
+#include "lwip/pbuf.h"
 #include "lwip/ip_addr.h"
 #include "lwip/ip4.h"
 #include "lwip/ip6.h"
@@ -79,7 +88,7 @@ static void sess_update_epoll(struct session *s)
     uint32_t e = 0;
     if (s->fd < 0) return;
     if (sess_can_read(s)) e |= EPOLLIN;
-    if (s->out_len > s->out_off) e |= EPOLLOUT;
+    if (s->out_len > s->out_off || s->rx_head) e |= EPOLLOUT;
     memset(&ev, 0, sizeof(ev));
     ev.events = e;
     ev.data.u64 = (((uint64_t)s->fd) << 4) | 4;
@@ -125,6 +134,15 @@ static void sess_destroy(struct session *s)
         pcb_detach_abort((struct tcp_pcb *)s->pcb2);
         s->pcb2 = NULL;
     }
+    if (s->rx_head) {
+        /* free everything still queued from lwIP - pbuf_free follows ->next
+         * and releases the whole remaining chain (no leak on any exit path) */
+        pbuf_free(s->rx_head);
+        s->rx_head = s->rx_tail = NULL;
+        s->rx_bytes = 0;
+    }
+    free(s->outbuf);
+    s->outbuf = NULL;
     memset(s, 0, sizeof(*s));
 }
 
@@ -132,7 +150,7 @@ static void sess_destroy(struct session *s)
 static void sess_try_finish(struct session *s)
 {
     if (!s->used || s->closing) return;
-    if (s->tun_fin && s->cli_fin && s->out_len == 0) {
+    if (s->tun_fin && s->cli_fin && s->out_len == 0 && !s->rx_head) {
         struct tcp_pcb *pcb = (struct tcp_pcb *)s->pcb;
         if (pcb) {
             tcp_arg(pcb, NULL);
@@ -162,25 +180,77 @@ static void sess_kill(struct session *s, const char *why, int tunnel_fail)
 
 /* ---------------- outbuf flush ---------------- */
 
-static void sess_flush_out(struct session *s)
+/* Move the queued pbuf chain into the staging buffer. The pcb window is
+ * credited (tcp_recved) exactly for bytes that leave lwIP, so while the
+ * client socket is slow the advertised window stays closed and the queue
+ * never grows beyond one window (<= TCP_WND, and pbuf tot_len is 16-bit).
+ * When the staging buffer has room for the whole queue, it is consumed in
+ * ONE shot: copy, free the whole chain, credit. Partial consumption is
+ * deliberately avoided - pbuf_cat maintains tot_len only on the chain
+ * head, so eating leading pbufs would leave the bookkeeping inconsistent. */
+static void sess_rx_drain(struct session *s)
 {
-    while (s->used && !s->closing && s->out_len > s->out_off && s->fd >= 0) {
-        ssize_t n = x_write(s->fd, s->outbuf + s->out_off, s->out_len - s->out_off);
-        if (n > 0) {
-            s->out_off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            sess_update_epoll(s); /* enables EPOLLOUT */
+    if (!s->rx_head) return;
+    if (!s->outbuf) {
+        s->outbuf = malloc(TCP_WND);
+        if (!s->outbuf) {
+            logf_w(LOG_E, "no memory for staging buffer fd=%d", s->fd);
+            sess_kill(s, "no memory", 0);
             return;
         }
-        sess_kill(s, "client write error", 0);
-        return;
     }
-    if (!s->used || s->closing) return;
-    s->out_off = s->out_len = 0;
-    if (s->tun_fin && s->fd >= 0 && !s->cli_fin)
+    struct tcp_pcb *pcb = (struct tcp_pcb *)s->pcb;
+    if (s->rx_head->tot_len > 0 &&
+        s->out_len + s->rx_head->tot_len <= (size_t)TCP_WND) {
+        struct pbuf *ch = s->rx_head;   /* head tot_len = whole queue */
+        u16_t n = ch->tot_len;
+        u16_t copied = pbuf_copy_partial(ch, s->outbuf + s->out_len, n, 0);
+        if (copied != n) {
+            /* cannot happen - n is the chain tot_len; kill before touching
+             * the queue so sess_destroy frees everything untouched */
+            logf_w(LOG_E, "pbuf copy short fd=%d (%u/%u)", s->fd, copied, n);
+            sess_kill(s, "pbuf copy short", 0);
+            return;
+        }
+        s->out_len += copied;
+        s->rx_head = s->rx_tail = NULL;
+        s->rx_bytes -= n;
+        pbuf_free(ch);          /* ->next intact: frees the whole chain */
+        if (pcb)
+            tcp_recved(pcb, n);
+    }
+    if (s->rx_head && s->rx_head->tot_len == 0) {
+        /* unreachable with real lwIP traffic - anti-spin guard */
+        pbuf_free(s->rx_head);
+        s->rx_head = s->rx_tail = NULL;
+        s->rx_bytes = 0;
+    }
+}
+
+static void sess_flush_out(struct session *s)
+{
+    for (;;) {
+        while (s->used && !s->closing && s->out_len > s->out_off && s->fd >= 0) {
+            ssize_t n = x_write(s->fd, s->outbuf + s->out_off, s->out_len - s->out_off);
+            if (n > 0) {
+                s->out_off += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                sess_update_epoll(s); /* enables EPOLLOUT */
+                return;
+            }
+            sess_kill(s, "client write error", 0);
+            return;
+        }
+        if (!s->used || s->closing) return;
+        s->out_off = s->out_len = 0;
+        sess_rx_drain(s);       /* refill from the pbuf queue */
+        if (!s->used || s->closing) return; /* killed inside (no memory) */
+        if (s->out_len == 0) break;         /* queue empty - nothing to write */
+    }
+    if (s->tun_fin && !s->rx_head && s->fd >= 0 && !s->cli_fin)
         shutdown(s->fd, SHUT_WR); /* relay server FIN to the client */
     sess_update_epoll(s);
     sess_try_finish(s);
@@ -194,10 +264,10 @@ static err_t pcb_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err
     if (!s || s->closing) { if (p) pbuf_free(p); return ERR_OK; }
 
     if (p == NULL) {
-        /* server closed the stream (FIN) */
+        /* server closed the stream (FIN) - relayed once everything drains */
         s->tun_fin = 1;
         tcp_recv(tpcb, NULL);
-        if (s->out_len == 0 && s->fd >= 0 && !s->cli_fin)
+        if (!s->rx_head && s->out_len == s->out_off && s->fd >= 0 && !s->cli_fin)
             shutdown(s->fd, SHUT_WR);
         sess_update_epoll(s);
         sess_try_finish(s);
@@ -209,20 +279,15 @@ static err_t pcb_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err
     }
     if (s->state != SS_TUNNEL) { pbuf_free(p); return ERR_OK; }
 
-    /* TCP_WND = 2*MSS -> tot_len always fits the 8K session outbuf */
-    size_t tot = p->tot_len;
-    if (s->out_len + tot > sizeof(s->outbuf)) {
-        /* must not happen; memory corruption guard */
-        logf_w(LOG_E, "outbuf overflow guard fd=%d", s->fd);
-        tcp_recved(tpcb, (u16_t)tot);
-        pbuf_free(p);
-        sess_kill(s, "outbuf overflow", 0);
-        return ERR_OK;
-    }
-    pbuf_copy_partial(p, s->outbuf + s->out_len, (u16_t)tot, 0);
-    s->out_len += tot;
-    tcp_recved(tpcb, (u16_t)tot);
-    pbuf_free(p);
+    /* queue the chain; lwIP's own receive window bounds the queue - the
+     * window is only credited (tcp_recved in sess_rx_drain) when data
+     * actually moves towards the client socket */
+    s->rx_bytes += p->tot_len;
+    if (s->rx_head)
+        pbuf_cat(s->rx_head, p);    /* appends the chain, updates head tot_len */
+    else
+        s->rx_head = p;
+    s->rx_tail = p;
     s->last_activity = now_ms();
     sess_flush_out(s);
     return ERR_OK;

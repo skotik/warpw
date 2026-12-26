@@ -39,27 +39,34 @@
 #define MEMP_NUM_TCP_PCB        (WARPW_MAX_SESSIONS + 24)
 #define MEMP_NUM_TCP_PCB_LISTEN 4
 #define MEMP_NUM_TCP_PCB_TIME_WAIT 32
-#define MEMP_NUM_TCP_SEG        768
-#define MEMP_NUM_PBUF           160
+#define MEMP_NUM_TCP_SEG        1024
+#define MEMP_NUM_PBUF           256
 #define MEMP_NUM_UDP_PCB        8
 #define MEMP_NUM_NETBUF         0
 #define MEMP_NUM_NETCONN        0
 #define MEMP_NUM_SYS_TIMEOUT    48   /* HE dual-resolve grace timers included */
 #define MEMP_NUM_FRAG_PBUFS     0
 
-#define PBUF_POOL_SIZE          96
+#define PBUF_POOL_SIZE          192
 #define PBUF_POOL_BUFSIZE       1600
 
 /* TCP settings for a tunnel MTU of 1280 (MSS = 1240).
- * TCP_WND = 2*MSS: guarantees a single recv callback always fits the 8K
- * session staging buffer (see session.c) - "always consume the pbuf". */
+ * Window scaling is ON: TCP_WND (64 KB) is the total receive buffer, the
+ * 16-bit window field announces TCP_WND >> TCP_RCV_SCALE (= 16 KB).
+ * Without scaling the old 2480-byte window capped every connection at
+ * ~window/RTT (a few hundred kbit/s - video streaming barely worked).
+ * session.c queues the pbufs delivered by tcp_recv and credits
+ * tcp_recved() only when a chain moves into the client staging buffer,
+ * so the pending queue is bounded by this window. */
 #ifdef TCP_MSS
 #undef TCP_MSS /* conflicts with <netinet/tcp.h> */
 #endif
 #define TCP_MSS                 1240
-#define TCP_WND                 (2 * TCP_MSS)
-#define TCP_SND_BUF             (4 * TCP_MSS)
-#define TCP_SND_QUEUELEN        (2 * (TCP_SND_BUF / TCP_MSS) + 4)
+#define LWIP_WND_SCALE          1
+#define TCP_RCV_SCALE           2
+#define TCP_WND                 (64 * 1024)
+#define TCP_SND_BUF             (32 * 1024)
+#define TCP_SND_QUEUELEN        (2 * (TCP_SND_BUF / TCP_MSS) + 8)
 #define TCP_QUEUE_OOSEQ         0
 #define TCP_LISTEN_BACKLOG      1
 #define TCP_OVERSIZE_DISABLE    1
@@ -78,7 +85,9 @@
 #define IP_REASSEMBLY           0
 #define IP_FRAG                 0
 
+#ifndef LWIP_STATS
 #define LWIP_STATS              0
+#endif
 #define LWIP_DEBUG              0
 
 /* Byte order: use libc functions, not lwIP macros (conflict with arpa/inet.h) */

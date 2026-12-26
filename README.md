@@ -275,6 +275,26 @@ The code only needs Linux 2.6.x-era APIs: `epoll` (the old
 - Only TCP inside the tunnel (no UDP ASSOCIATE in SOCKS5), and no SOCKS
   username/password authentication.
 
+## Changes in 1.5.3
+
+- Performance: lwIP TCP windows raised from 2*MSS / 4*MSS (2480 / 4960
+  bytes, no scaling) to 64 KB receive / 32 KB send with RFC 1323 window
+  scaling (factor 4). Per-connection throughput used to be capped at
+  ~window/RTT - a few hundred kbit/s on typical RTTs, which made video
+  streaming barely usable; it is now in the Mbps range (the WireGuard
+  tunnel, the server and the keys are unchanged - the ceiling was purely
+  the userspace TCP stack inside warpw).
+- The tunnel->client data path was reworked for the bigger window: pbuf
+  chains delivered by lwIP are queued per session and consumed (and
+  tcp_recved() credited) only as the client socket accepts data, so the
+  pending queue is bounded by the advertised window. The per-session
+  staging buffer is now allocated on demand (TCP_WND bytes) instead of a
+  fixed 8 K array in every session slot. Every queued pbuf is freed
+  exactly once (on consumption, on session destroy, on abort/error
+  paths), so the rework leaks nothing; static pools were raised to match
+  the bigger window: PBUF_POOL_SIZE 96 -> 192, MEMP_NUM_TCP_SEG
+  768 -> 1024, MEMP_NUM_PBUF 160 -> 256.
+
 ## Changes in 1.5.2
 
 - DNS cache reworked: one entry per name holds both address families and is

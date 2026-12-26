@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+struct pbuf;                    /* lwIP, full type in lwip/pbuf.h */
+
 #define WARPW_MAX_SESSIONS 64
 #define WARPW_SESS_BUF     8192
 #define WARPW_REQ_MAX      8192
@@ -60,9 +62,15 @@ struct session {
     size_t  in_len;             /* http tail awaiting connection */
     int     backpressure;       /* 1 - EPOLLIN removed */
 
-    /* staging tunnel->client */
-    uint8_t outbuf[WARPW_SESS_BUF];
-    size_t  out_off, out_len;
+    /* staging tunnel->client: lwIP pbuf queue (delivered by tcp_recv) +
+     * staging buffer for the client socket write (heap, allocated on first
+     * data, TCP_WND bytes). tcp_recved() is credited only as pbufs are
+     * consumed - the advertised window bounds the queue. */
+    struct pbuf *rx_head;       /* first queued chain, NULL = queue empty */
+    struct pbuf *rx_tail;       /* last queued chain */
+    size_t       rx_bytes;      /* bytes currently queued */
+    uint8_t     *outbuf;        /* staging buffer (TCP_WND bytes, malloc'd) */
+    size_t       out_off, out_len;
 
     /* protocol buffer (request heads) */
     uint8_t req[WARPW_REQ_MAX];
