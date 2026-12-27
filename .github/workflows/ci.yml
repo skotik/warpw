@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Fast sanity build: win64 + the maintainer's native armv7-soft target,
+# with a qemu smoke test of the armv7 binary (catches Illegal-instruction
+# regressions on the no-FPU-userspace brcmarm targets). The full matrix
+# (13 targets incl. the OpenWrt MIPS toolchains) lives in release.yml and
+# runs on v* tags and manual workflow_dispatch.
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cross toolchains (win64 + armv7-soft only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabi libc6-dev-armel-cross \
+            gcc-mingw-w64
+
+      - name: Build static musl (arm-soft root)
+        run: |
+          tar -xzf .github/deps/musl-1.2.5.tar.gz -C /tmp
+          b=/tmp/musl-build-arm-soft
+          mkdir -p "$b" && cd "$b"
+          CC=arm-linux-gnueabi-gcc /tmp/musl-1.2.5/configure --prefix="$HOME/musl-root/arm-soft"
+          make -j"$(nproc)" install
+
+      - name: Build (armv7-soft + win64)
+        run: |
+          M="$HOME/musl-root"
+          rm -f -- *.o
+          make NAME=armv7-soft-linux CC="$M/arm-soft/bin/musl-gcc" \
+               ARCH='-march=armv7-a -mfloat-abi=soft' \
+               CFLAGS='-Os -Wall -Wextra -Wno-clobbered' \
+               LDFLAGS='-static -s -Wl,--gc-sections'
+          file bin/warpw-armv7-soft-linux
+          make win64 CC=x86_64-w64-mingw32-gcc
+          file bin/warpw-win64.exe
+
+      - name: Smoke test armv7-soft under qemu
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          qemu-arm-static ./bin/warpw-armv7-soft-linux -h

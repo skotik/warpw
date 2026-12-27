@@ -10,6 +10,24 @@ permissions:
 
 # Single-job pipeline: one VM builds every target sequentially.
 #
+# Toolchain sources, per target family:
+#  - Debian cross gcc + musl 1.2.5 built out-of-tree from the vendored
+#    upstream tarball (.github/deps/musl-1.2.5.tar.gz) for x86_64/i686/
+#    aarch64/ARM and riscv64.
+#  - Prebuilt OpenWrt 25.12.7 toolchains for the three MIPS targets. A
+#    Debian cross gcc cannot serve them: its mips/mipsel multilibs are
+#    n32/64 and both are hard-float (no soft-float libgcc variant to link
+#    a soft-float musl against), and its glibc dev headers ship no
+#    soft-float stubs either. The OpenWrt toolchains are the compilers the
+#    router firmware ecosystem actually uses: ramips/mt7621 -> mipsel_24kc
+#    (Keenetic/Xiaomi/Padavan MT762x), ath79/generic -> mips_24kc (classic
+#    Atheros TP-Link/MikroTik MIPSBE), octeon/generic -> mips64 n64
+#    (Ubiquiti EdgeRouter, Cavium Octeon). All three verified to emit
+#    "FP ABI: Soft float" and to link warpw fully static; mips64 being
+#    soft-float makes the binary safe on any Octeon kernel regardless of
+#    FPU-emulator configuration.
+#  - mingw for Windows.
+#
 # Why not a matrix? Each matrix entry pays VM startup + apt + a full musl
 # build on its own runner, and billed minutes round up per job (Linux bills
 # 1:1). The consolidated pipeline spends roughly a third of the runner
@@ -36,19 +54,22 @@ jobs:
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
             gcc-arm-linux-gnueabi libc6-dev-armel-cross \
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
-            gcc-mingw-w64
+            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            gcc-mingw-w64 zstd
 
       # Build static musl out-of-tree from the vendored upstream tarball
-      # (.github/deps/musl-1.2.5.tar.gz, MIT, (c) Rich Felker et al.,
+      # (MIT, (c) Rich Felker et al.,
       # sha256 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4;
       # license text: .github/deps/musl-1.2.5-COPYRIGHT). No network downloads:
       # musl.libc.org times out from runners (curl exit 28), the Debian pool
       # mirror was a workaround for exactly that.
       #
-      # One root per toolchain triplet; arm-soft serves both armv6-soft and
-      # armv7-soft — identical compiler and identical musl flags, the
-      # per-target -march only applies to warpw objects, so both targets
-      # link exactly the same musl objects as the old matrix setup did.
+      # One root per toolchain triplet; arm-soft serves armv5te/armv6/armv7
+      # — Debian's armel compiler defaults to -march=armv5te and the musl
+      # objects come out v5TE-clean (verified: no ldrex/strex in libc.a),
+      # the per-target -march only applies to warpw objects. riscv64 gets
+      # its own root; MIPS roots are not built here at all (OpenWrt
+      # toolchains below bring their own musl).
       - name: Build static musl
         run: |
           tar -xzf .github/deps/musl-1.2.5.tar.gz -C /tmp
@@ -64,6 +85,30 @@ jobs:
           build_musl aarch64-linux-gnu-gcc   "$HOME/musl-root/aarch64"
           build_musl arm-linux-gnueabi-gcc   "$HOME/musl-root/arm-soft"
           build_musl arm-linux-gnueabihf-gcc "$HOME/musl-root/arm-hard"
+          build_musl riscv64-linux-gnu-gcc   "$HOME/musl-root/riscv64"
+
+      # Prebuilt OpenWrt toolchains for MIPS. .tar.zst bundles, checksums
+      # pinned to the sha256sums published in the same target directory on
+      # downloads.openwrt.org (re-check and re-pin on a release bump).
+      # The gcc wrapper inside refuses to run quietly without STAGING_DIR.
+      - name: Install OpenWrt toolchains (mipsel/mips/mips64)
+        run: |
+          mkdir -p /tmp/owtc && cd /tmp/owtc
+          cat > owtc.sha256 <<'EOF'
+          dcedd8bae6d73a4ae46530097cb97789a711a1b598473545c2fbb7521301a0e7  owtc-mipsel.tar.zst
+          2bf7edd6dcacbd7e2b604892fa41fc20885605bd941104fe6bd720962a21ff9c  owtc-mips.tar.zst
+          54d5ce6c73665e11a7e57e5668a5575fce510560b7706abe774e272ab7c3165d  owtc-mips64.tar.zst
+          EOF
+          B=https://downloads.openwrt.org/releases/25.12.7/targets
+          curl -f --retry 3 -o owtc-mipsel.tar.zst \
+            "$B/ramips/mt7621/openwrt-toolchain-25.12.7-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -f --retry 3 -o owtc-mips.tar.zst \
+            "$B/ath79/generic/openwrt-toolchain-25.12.7-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -f --retry 3 -o owtc-mips64.tar.zst \
+            "$B/octeon/generic/openwrt-toolchain-25.12.7-octeon-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          sha256sum -c owtc.sha256
+          mkdir -p x
+          for f in owtc-*.tar.zst; do tar --zstd -xf "$f" -C x; done
 
       # All targets in one working tree. NOTE: object files land in the tree
       # root without a NAME suffix, so they MUST be removed before each
@@ -74,6 +119,7 @@ jobs:
       - name: Build
         run: |
           M="$HOME/musl-root"
+          OW=/tmp/owtc/x
           build() { # $1 = name, $2 = CC, $3 = ARCH
             rm -f -- *.o
             make NAME="$1" CC="$2" ARCH="$3" \
@@ -82,12 +128,25 @@ jobs:
             file "bin/warpw-$1"
             stat -c '%s bytes' "bin/warpw-$1"
           }
-          build x86_64-linux     "$M/x86_64/bin/musl-gcc"   ''
-          build i686-linux       "$M/i686/bin/musl-gcc"     ''
-          build aarch64-linux    "$M/aarch64/bin/musl-gcc"  ''
-          build armv6-soft-linux "$M/arm-soft/bin/musl-gcc" '-march=armv6 -mfloat-abi=soft'
-          build armv7-soft-linux "$M/arm-soft/bin/musl-gcc" '-march=armv7-a -mfloat-abi=soft'
-          build armv7-hard-linux "$M/arm-hard/bin/musl-gcc" '-march=armv7-a -mfpu=vfpv3-d16'
+          build x86_64-linux       "$M/x86_64/bin/musl-gcc"   ''
+          build i686-linux         "$M/i686/bin/musl-gcc"     ''
+          build aarch64-linux      "$M/aarch64/bin/musl-gcc"  ''
+          build armv5te-soft-linux "$M/arm-soft/bin/musl-gcc" '-march=armv5te -mfloat-abi=soft'
+          build armv6-soft-linux   "$M/arm-soft/bin/musl-gcc" '-march=armv6 -mfloat-abi=soft'
+          build armv7-soft-linux   "$M/arm-soft/bin/musl-gcc" '-march=armv7-a -mfloat-abi=soft'
+          build armv7-hard-linux   "$M/arm-hard/bin/musl-gcc" '-march=armv7-a -mfpu=vfpv3-d16'
+          build riscv64-linux      "$M/riscv64/bin/musl-gcc"  ''
+          # MIPS via OpenWrt toolchains: the toolchain preset IS the ABI we
+          # want (mipsel/mips = mips32r2 soft-float, mips64 = n64 BE
+          # soft-float, all verified "FP ABI: Soft float"), so no extra
+          # ARCH flags — the binary matches what OpenWrt ships for those
+          # router families.
+          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-ramips-mt7621_gcc-14.3.0_musl/toolchain-mipsel_24kc_gcc-14.3.0_musl"
+          build mipsel-soft-linux  "$STAGING_DIR/bin/mipsel-openwrt-linux-gcc" ''
+          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-ath79-generic_gcc-14.3.0_musl/toolchain-mips_24kc_gcc-14.3.0_musl"
+          build mips-soft-linux    "$STAGING_DIR/bin/mips-openwrt-linux-gcc"   ''
+          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-octeon-generic_gcc-14.3.0_musl/toolchain-mips64_octeonplus_64_gcc-14.3.0_musl"
+          build mips64-linux       "$STAGING_DIR/bin/mips64-openwrt-linux-gcc" ''
           # win64/win32 objects carry .w64/.w32 suffixes and cannot clash
           # with each other, no clean needed between them.
           make win64 CC=x86_64-w64-mingw32-gcc
@@ -99,7 +158,7 @@ jobs:
       - name: Smoke test (host binary)
         run: ./bin/warpw-x86_64-linux -h
 
-      # One bundle instead of 8 per-target artifacts; binaries live on in the
+      # One bundle instead of N per-target artifacts; binaries live on in the
       # release assets, the artifact itself is only a debugging convenience
       # (also the only output of manual workflow_dispatch runs).
       - uses: actions/upload-artifact@v7
