@@ -141,11 +141,11 @@ jobs:
           # soft-float, all verified "FP ABI: Soft float"), so no extra
           # ARCH flags — the binary matches what OpenWrt ships for those
           # router families.
-          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-ramips-mt7621_gcc-14.3.0_musl/toolchain-mipsel_24kc_gcc-14.3.0_musl"
+          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64/toolchain-mipsel_24kc_gcc-14.3.0_musl"
           build mipsel-soft-linux  "$STAGING_DIR/bin/mipsel-openwrt-linux-gcc" ''
-          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-ath79-generic_gcc-14.3.0_musl/toolchain-mips_24kc_gcc-14.3.0_musl"
+          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-ath79-generic_gcc-14.3.0_musl.Linux-x86_64/toolchain-mips_24kc_gcc-14.3.0_musl"
           build mips-soft-linux    "$STAGING_DIR/bin/mips-openwrt-linux-gcc"   ''
-          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-octeon-generic_gcc-14.3.0_musl/toolchain-mips64_octeonplus_64_gcc-14.3.0_musl"
+          export STAGING_DIR="$OW/openwrt-toolchain-25.12.7-octeon-generic_gcc-14.3.0_musl.Linux-x86_64/toolchain-mips64_octeonplus_64_gcc-14.3.0_musl"
           build mips64-linux       "$STAGING_DIR/bin/mips64-openwrt-linux-gcc" ''
           # win64/win32 objects carry .w64/.w32 suffixes and cannot clash
           # with each other, no clean needed between them.
