@@ -5,7 +5,7 @@
  *
  * Build/run:  warpw [-x 0|1|2|3] [-d] [-l FILE|syslog] [-m MTU] [-r SEC] [-n] config.conf
  */
-#define WARPW_VERSION "1.5.3"
+#define WARPW_VERSION "1.5.4-dev"
 
 #include "log.h"
 #include "config.h"
@@ -73,9 +73,16 @@ static void usage(const char *argv0)
             "             the same time, connect over the family that won last\n"
             "             time (IPv6 first), and also start the other family in\n"
             "             parallel after %d ms - first established connection wins\n"
+            "  -spare [N] experimental: keep up to N spare connections to recently\n"
+            "             used hosts (speculative pre-connect - the next request\n"
+            "             to the same host gets an already established connection\n"
+            "             and skips DNS+handshake). Global cap across ALL hosts;\n"
+            "             unused spares close after %u s. N optional: default 2,\n"
+            "             hard max %d. Without the flag behavior is unchanged\n"
             "  -n         log DNS names being resolved (debugging aid)\n"
             "  -h         this help\n",
-            argv0, WARPW_DEFAULT_MTU, WARPW_MAX_MTU, WARPW_HE_DELAY_MS);
+            argv0, WARPW_DEFAULT_MTU, WARPW_MAX_MTU, WARPW_HE_DELAY_MS,
+            (unsigned)(WARPW_SPARE_TTL_MS / 1000u), 4);
 }
 
 /* fork twice, detach from the terminal, stdio -> /dev/null.
@@ -152,6 +159,19 @@ int main(int argc, char **argv)
             fprintf(stderr, "warpw: -ipv requires a value (0, 4, 6, 46 or 64)\n");
             usage(argv[0]);
             return 1;
+        } else if (!strcmp(argv[i], "-spare")) {
+            /* speculative pre-connect pool, opt-in; the numeric value is
+             * optional: bare flag = default cap, values above 4 are clamped,
+             * -spare 0 disables the pool (same as omitting the flag) */
+            int n = 2;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+                n = atoi(argv[++i]);
+            if (n < 0) n = 0;
+            if (n > 4) {
+                fprintf(stderr, "warpw: -spare: cap %d exceeds the hard max 4, clamped\n", n);
+                n = 4;
+            }
+            g_spare_cap = n;
         } else if (!strcmp(argv[i], "-d")) {
             want_daemon = 1;
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -243,6 +263,10 @@ int main(int argc, char **argv)
                           "after %d ms)", WARPW_HE_DELAY_MS);
             break;
     }
+
+    if (g_spare_cap > 0)
+        logf_w(LOG_I, "spare pool: enabled (cap %d, ttl %u s) - experimental",
+               g_spare_cap, (unsigned)(WARPW_SPARE_TTL_MS / 1000u));
 
     if (want_daemon && daemonize()) {
         logf_w(LOG_E, "daemonize failed");

@@ -44,6 +44,18 @@ u32_t warpw_lwip_rand(void);
 
 /* LWIP_DEBUG=0 - lwIP debug output compiled out entirely */
 #define LWIP_PLATFORM_DIAG(x)   do { } while (0)
+/* Recoverable lwIP errors (LWIP_ERROR): print to stderr and run the caller's
+ * handler. Every LWIP_ERROR site in lwIP passes a recovery handler, so the
+ * condition is survivable by design; aborting the whole proxy on one took
+ * the daemon down in the field ("tcp_poll: invalid pcb" at tcp.c:2109).
+ * Defining LWIP_ERROR here skips debug.h's own definition, which maps
+ * LWIP_ERROR to the aborting LWIP_PLATFORM_ASSERT. Only LWIP_ASSERT (real
+ * invariant violations) still aborts. */
+#define LWIP_ERROR(message, expression, handler) do { \
+    if (!(expression)) { \
+        fprintf(stderr, "lwIP error: %s:%d: %s\n", __FILE__, __LINE__, (char *)(message)); \
+        handler; \
+    } } while (0)
 #define LWIP_PLATFORM_ASSERT(x) do { \
     fprintf(stderr, "lwIP assert: %s:%d: %s\n", __FILE__, __LINE__, (char *)(x)); \
     abort(); } while (0)

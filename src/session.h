@@ -17,6 +17,11 @@ struct pbuf;                    /* lwIP, full type in lwip/pbuf.h */
 #define WARPW_CONN_WAIT_MS 10000    /* tcp connect inside the tunnel */
 #define WARPW_HE_DELAY_MS  250      /* RFC 8305: head start for the preferred family */
 #define WARPW_HE_DNS_MS    1500     /* dual resolve: proceed with the first result */
+#define WARPW_SPARE_TTL_MS 20000u   /* idle spare connection lifetime (-spare) */
+
+/* Speculative spare pool (-spare): total spare connections across all
+ * hosts, 0 = disabled (default, zero footprint). */
+extern int g_spare_cap;
 
 enum sproto { SP_SOCKS5, SP_HTTP };
 

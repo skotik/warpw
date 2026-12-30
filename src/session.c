@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #endif
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,7 @@ int g_af_mode = WARPW_AF_HE; /* -4/-6/-46/-64 override; default = Happy Eyeballs
 
 static err_t pcb_connected(void *arg, struct tcp_pcb *tpcb, err_t err);
 static void proto_fail_reply(struct session *s, int code);
+static void proto_success_reply(struct session *s);
 static int target_failover(struct session *s);
 static void target_resolve_cb(const char *name, void *ipaddr_void, void *arg);
 
@@ -261,7 +263,14 @@ static void sess_flush_out(struct session *s)
 static err_t pcb_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
 {
     struct session *s = ((struct tgt_attempt *)arg)->s;
-    if (!s || s->closing) { if (p) pbuf_free(p); return ERR_OK; }
+    if (!s) { if (p) pbuf_free(p); return ERR_OK; }
+    if (s->closing) {
+        /* the session was killed earlier: sess_destroy already aborted (freed)
+         * this pcb - lwIP contract (tcp.h tcp_abort docs): return ERR_ABRT so
+         * tcp_input jumps to its "aborted" label and never touches the pcb */
+        if (p) pbuf_free(p);
+        return ERR_ABRT;
+    }
 
     if (p == NULL) {
         /* server closed the stream (FIN) - relayed once everything drains */
@@ -271,7 +280,9 @@ static err_t pcb_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err
             shutdown(s->fd, SHUT_WR);
         sess_update_epoll(s);
         sess_try_finish(s);
-        return ERR_OK;
+        /* sess_try_finish may have destroyed the session (both sides closed,
+         * buffers empty) - that aborts the pcb: return ERR_ABRT, see above */
+        return s->closing ? ERR_ABRT : ERR_OK;
     }
     if (err != ERR_OK) {
         pbuf_free(p);
@@ -290,7 +301,11 @@ static err_t pcb_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err
     s->rx_tail = p;
     s->last_activity = now_ms();
     sess_flush_out(s);
-    return ERR_OK;
+    /* sess_flush_out may have killed the session (client write error, no
+     * memory, pbuf copy short) - sess_destroy aborted (freed) this pcb, so
+     * returning ERR_OK here made lwIP keep using freed memory (the field
+     * crash behind "tcp_poll: invalid pcb"). ERR_ABRT = pcb is gone. */
+    return s->closing ? ERR_ABRT : ERR_OK;
 }
 
 static err_t pcb_sent(void *arg, struct tcp_pcb *tpcb, u16_t len)
@@ -352,6 +367,359 @@ static err_t pcb_poll(void *arg, struct tcp_pcb *tpcb)
         return ERR_ABRT;
     }
     return ERR_OK;
+}
+
+/* ---------------- speculative spare pool (opt-in, -spare) ----------------
+ * After a session successfully connects to a target, one extra connection to
+ * the same host:port is opened in advance and parked here. The next request
+ * to the same host is handed that connection already established, saving a
+ * full round trip through the tunnel. Unused spares are closed after
+ * WARPW_SPARE_TTL_MS. Strictly opt-in: g_spare_cap = 0 (the default) means
+ * the pool is never touched - zero memory, behavior identical to previous
+ * releases. Global cap = total spares across ALL hosts (weak-device safe:
+ * hard ceiling WARPW_SPARE_MAX, parked pcbs hold no staging buffers and the
+ * receive window is not credited while parked, so pbuf usage stays ~0). */
+
+#define WARPW_SPARE_MAX     4        /* hard ceiling for weak devices */
+#define WARPW_SPARE_CONN_MS 10000u   /* spare connect attempt budget */
+
+int g_spare_cap = 0;                 /* -spare [N], 0 = disabled */
+
+struct spare_conn {
+    int      used;
+    int      ready;                  /* 1 = ESTABLISHED, 0 = connecting */
+    uint32_t since;                  /* slot creation, ms */
+    uint32_t born;                   /* entered the ready pool, ms */
+    char     host[264];              /* canonical: lowercase, no trailing dot */
+    uint16_t port;
+    int      fam;                    /* 4 or 6, family of the parked pcb */
+    uint8_t  dst_ip[4];
+    uint8_t  dst6[16];
+    struct tcp_pcb *pcb;
+    struct pbuf *rx_head, *rx_tail;  /* early data, bounded by the window */
+    size_t   rx_bytes;
+};
+
+static struct spare_conn g_spares[WARPW_SPARE_MAX];
+static uint32_t g_sp_created, g_sp_reused, g_sp_expired, g_sp_failed;
+
+static void spare_stats(void)
+{
+    logf_w(LOG_D, "spare stats: created=%u reused=%u expired=%u failed=%u",
+           g_sp_created, g_sp_reused, g_sp_expired, g_sp_failed);
+}
+
+static void spare_canon(const char *in, char *out, size_t cap)
+{
+    size_t n = strlen(in);
+    if (n && in[n - 1] == '.') n--;      /* example.com. == example.com */
+    if (n >= cap) n = cap - 1;
+    for (size_t i = 0; i < n; i++)
+        out[i] = (char)tolower((unsigned char)in[i]);
+    out[n] = 0;
+}
+
+/* Detach spare callbacks and close the pcb. Graceful close (FIN) where the
+ * pcb state allows it, abort otherwise; lwIP frees the pcb either way. */
+static void spare_close_pcb(struct spare_conn *sp)
+{
+    struct tcp_pcb *pcb = sp->pcb;
+    if (!pcb) return;
+    sp->pcb = NULL;
+    tcp_arg(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_sent(pcb, NULL);
+    tcp_err(pcb, NULL);
+    tcp_poll(pcb, NULL, 0);
+    if (tcp_close(pcb) != ERR_OK)
+        tcp_abort(pcb);
+}
+
+static void spare_clear_queue(struct spare_conn *sp)
+{
+    if (sp->rx_head) {
+        pbuf_free(sp->rx_head);
+        sp->rx_head = sp->rx_tail = NULL;
+        sp->rx_bytes = 0;
+    }
+}
+
+static void spare_drop(struct spare_conn *sp, const char *why)
+{
+    if (!sp->used) return;
+    logf_w(LOG_D, "spare drop %s:%u (v%d, %s)", sp->host, sp->port, sp->fam, why);
+    spare_close_pcb(sp);
+    spare_clear_queue(sp);
+    sp->used = 0;
+    g_sp_expired++;
+    spare_stats();
+}
+
+static err_t spare_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
+{
+    struct spare_conn *sp = (struct spare_conn *)arg;
+    if (!sp || !sp->used || tpcb != sp->pcb) {
+        /* stale callback arg (slot taken/reused) or foreign pcb: the slot no
+         * longer owns tpcb - swallow the event */
+        if (p) pbuf_free(p);
+        return ERR_OK;
+    }
+    if (p == NULL) {
+        /* server closed the parked connection - useless for reuse */
+        spare_drop(sp, "server closed");
+        return ERR_OK;
+    }
+    if (err != ERR_OK) { pbuf_free(p); return ERR_OK; }
+    /* queue the chain; tcp_recved() is NOT credited while parked, so the
+     * advertised window stays closed and the queue is bounded by TCP_WND,
+     * exactly like a session queue (consumed after handover) */
+    sp->rx_bytes += p->tot_len;
+    if (sp->rx_head) pbuf_cat(sp->rx_head, p);
+    else sp->rx_head = p;
+    sp->rx_tail = p;
+    return ERR_OK;
+}
+
+static void spare_err(void *arg, err_t err)
+{
+    struct spare_conn *sp = (struct spare_conn *)arg;
+    (void)err;
+    if (!sp || !sp->used) return;    /* lwIP already destroyed the pcb */
+    sp->pcb = NULL;
+    spare_clear_queue(sp);
+    if (sp->ready) {
+        sp->used = 0;
+        g_sp_expired++;
+        logf_w(LOG_D, "spare reset %s:%u (v%d)", sp->host, sp->port, sp->fam);
+    } else {
+        sp->used = 0;
+        g_sp_failed++;
+        logf_w(LOG_D, "spare connect failed %s:%u", sp->host, sp->port);
+    }
+    spare_stats();
+}
+
+static err_t spare_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
+{
+    struct spare_conn *sp = (struct spare_conn *)arg;
+    if (!sp || !sp->used || tpcb != sp->pcb) {
+        /* stale arg: the slot was taken/reused while this pcb was still
+         * connecting - do not touch the slot */
+        return ERR_OK;
+    }
+    if (err != ERR_OK) {              /* not reachable with this lwIP: the
+                                       * connected cb fires with ERR_OK only */
+        spare_close_pcb(sp);
+        spare_clear_queue(sp);
+        sp->used = 0;
+        g_sp_failed++;
+        logf_w(LOG_D, "spare connect error %s:%u (err %d)", sp->host, sp->port, err);
+        spare_stats();
+        return ERR_ABRT; /* spare_close_pcb freed the pcb (tcp_close SYN_SENT) */
+    }
+    sp->ready = 1;
+    sp->born = now_ms();
+    g_sp_created++;
+    logf_w(LOG_D, "spare ready %s:%u (v%d)", sp->host, sp->port, sp->fam);
+    spare_stats();
+    return ERR_OK;
+}
+
+/* Open one spare to the target of session s (address already resolved in
+ * s->dst_ip/s->dst6). Called after every successful session connect and
+ * after every spare handover, so a busy host always has one warm socket. */
+static void spare_maybe_create(struct session *s, int fam)
+{
+    if (g_spare_cap <= 0) return;
+
+    char canon[264];
+    spare_canon(s->host, canon, sizeof(canon));
+    if (!canon[0]) return;
+
+    int count = 0, free_i = -1;
+    for (int i = 0; i < WARPW_SPARE_MAX; i++) {
+        if (!g_spares[i].used) {
+            if (free_i < 0) free_i = i;
+            continue;
+        }
+        count++;
+        if (g_spares[i].port == s->port && !strcasecmp(g_spares[i].host, canon))
+            return;                  /* one spare per host:port is enough */
+    }
+    if (count >= g_spare_cap || free_i < 0) return;
+
+    struct spare_conn *sp = &g_spares[free_i];
+    memset(sp, 0, sizeof(*sp));
+    snprintf(sp->host, sizeof(sp->host), "%s", canon);
+    sp->port = s->port;
+    sp->fam = fam;
+    sp->since = now_ms();
+    memcpy(sp->dst_ip, s->dst_ip, 4);
+    memcpy(sp->dst6, s->dst6, 16);
+
+    ip_addr_t dst;
+    memset(&dst, 0, sizeof(dst));
+    if (fam == 6) {
+        ip6_addr_t a6;
+        memset(&a6, 0, sizeof(a6));
+        memcpy(a6.addr, s->dst6, 16);
+        ip_addr_copy_from_ip6(dst, a6);
+    } else {
+        memcpy(&ip_2_ip4(&dst)->addr, s->dst_ip, 4);
+    }
+
+    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
+    if (!pcb) return;                /* no memory - pool stays as is */
+    sp->used = 1;
+    sp->pcb = pcb;   /* the slot owns the pcb from here on - spare_take,
+                      * spare_close_pcb and the sweeper all read sp->pcb */
+    tcp_arg(pcb, sp);
+    tcp_recv(pcb, spare_recv);
+    tcp_err(pcb, spare_err);
+    err_t err = tcp_connect(pcb, &dst, sp->port, spare_connected);
+    if (err != ERR_OK) {
+        tcp_arg(pcb, NULL);
+        tcp_recv(pcb, NULL);
+        tcp_err(pcb, NULL);
+        tcp_abort(pcb);
+        sp->pcb = NULL;
+        sp->used = 0;
+        g_sp_failed++;
+        logf_w(LOG_D, "spare tcp_connect failed %s:%u (err %d)",
+               sp->host, sp->port, err);
+        spare_stats();
+    }
+}
+
+/* Hand the ready spare to a fresh session for the same host:port.
+ * Returns 1 when the session is now in SS_TUNNEL on the parked pcb. */
+static int spare_take(struct session *s)
+{
+    if (g_spare_cap <= 0) return 0;
+
+    char canon[264];
+    spare_canon(s->host, canon, sizeof(canon));
+    for (int i = 0; i < WARPW_SPARE_MAX; i++) {
+        struct spare_conn *sp = &g_spares[i];
+        if (!sp->used || !sp->ready) continue;
+        if (sp->port != s->port || strcasecmp(sp->host, canon)) continue;
+        /* strict family modes must receive exactly their family; the
+         * preference modes (HE/46/64) accept either - an established
+         * connection to the same host wins over the family preference */
+        if ((g_af_mode == WARPW_AF_4 && sp->fam != 4) ||
+            (g_af_mode == WARPW_AF_6 && sp->fam != 6))
+            continue;
+
+        struct tcp_pcb *pcb = sp->pcb;
+        if (!pcb) {
+            /* defensive: used+ready with no pcb must never happen; clear the
+             * slot instead of passing NULL into tcp_arg/tcp_poll (the field
+             * build died on "tcp_poll: invalid pcb") */
+            sp->used = 0;
+            continue;
+        }
+        struct pbuf *rxh = sp->rx_head;
+        struct pbuf *rxt = sp->rx_tail;
+        size_t rxb = sp->rx_bytes;
+        int fam = sp->fam;
+        uint8_t ip4[4], ip6[16];
+        memcpy(ip4, sp->dst_ip, 4);
+        memcpy(ip6, sp->dst6, 16);
+        sp->pcb = NULL;
+        sp->rx_head = sp->rx_tail = NULL;
+        sp->rx_bytes = 0;
+        sp->used = 0;
+
+        /* rewire the pcb from spare callbacks to session callbacks */
+        tcp_arg(pcb, NULL);
+        tcp_recv(pcb, NULL);
+        tcp_sent(pcb, NULL);
+        tcp_err(pcb, NULL);
+        tcp_poll(pcb, NULL, 0);
+        s->at1.s = s;
+        s->at1.role = 1;
+        s->at1.fam = fam;
+        tcp_arg(pcb, &s->at1);
+        tcp_recv(pcb, pcb_recv);
+        tcp_sent(pcb, pcb_sent);
+        tcp_err(pcb, pcb_err);
+        tcp_poll(pcb, pcb_poll, 16);
+
+        s->dst_is_v6 = fam == 6;
+        memcpy(s->dst_ip, ip4, 4);
+        memcpy(s->dst6, ip6, 16);
+        s->pcb = pcb;
+        s->pcb2 = NULL;
+        s->attempts = 1;
+        s->state = SS_TUNNEL;
+        s->last_activity = now_ms();
+        s->rx_head = rxh;
+        s->rx_tail = rxt;
+        s->rx_bytes = rxb;
+
+        g_sp_reused++;
+        logf_w(LOG_D, "spare reused fd=%d -> %s:%u (v%d)",
+               s->fd, s->host, s->port, fam);
+        if (!s->have_dst_ip)
+            tun_dns_set_order(s->host, fam);
+        proto_success_reply(s);
+        /* http tail (rebuilt head / body), same as pcb_connected */
+        if (s->in_len) {
+            size_t chunk = s->in_len > TCP_MSS ? TCP_MSS : s->in_len;
+            if (tcp_write(pcb, s->inbuf, (u16_t)chunk, TCP_WRITE_FLAG_COPY) == ERR_OK) {
+                s->pending_ack += chunk;
+                if (s->in_len > chunk)
+                    memmove(s->inbuf, s->inbuf + chunk, s->in_len - chunk);
+                s->in_len -= chunk;
+            }
+            tcp_output(pcb);
+        }
+        sess_update_epoll(s);
+        spare_maybe_create(s, fam);  /* keep one warm socket behind */
+        return 1;
+    }
+    return 0;
+}
+
+static void spare_sweep(uint32_t now)
+{
+    if (g_spare_cap <= 0) return;
+    for (int i = 0; i < WARPW_SPARE_MAX; i++) {
+        struct spare_conn *sp = &g_spares[i];
+        if (!sp->used) continue;
+        if (!sp->ready) {
+            if (now - sp->since > WARPW_SPARE_CONN_MS) {
+                logf_w(LOG_D, "spare connect timeout %s:%u", sp->host, sp->port);
+                spare_close_pcb(sp);
+                spare_clear_queue(sp);
+                sp->used = 0;
+                g_sp_failed++;
+                spare_stats();
+            }
+            continue;
+        }
+        if (now - sp->born > WARPW_SPARE_TTL_MS)
+            spare_drop(sp, "ttl");
+    }
+}
+
+static void spare_abort_all(void)
+{
+    for (int i = 0; i < WARPW_SPARE_MAX; i++) {
+        struct spare_conn *sp = &g_spares[i];
+        if (!sp->used) continue;
+        if (sp->pcb) {
+            tcp_arg(sp->pcb, NULL);
+            tcp_recv(sp->pcb, NULL);
+            tcp_sent(sp->pcb, NULL);
+            tcp_err(sp->pcb, NULL);
+            tcp_poll(sp->pcb, NULL, 0);
+            tcp_abort(sp->pcb);      /* endpoint switch: RST is fine */
+            sp->pcb = NULL;
+        }
+        spare_clear_queue(sp);
+        sp->used = 0;
+    }
 }
 
 /* ---------------- target connect ---------------- */
@@ -543,6 +911,10 @@ static void target_resolve2_cb(const char *name, const void *v4, const void *v6,
 
 static int target_start(struct session *s)
 {
+    /* speculative pool: an already-established connection to the same
+     * host:port replaces DNS + tcp_connect entirely */
+    if (spare_take(s))
+        return 0;
     if (s->have_dst_ip)
         return target_tcp_connect(s, s->dst_is_v6, 1);
 
@@ -1162,7 +1534,7 @@ static err_t pcb_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
         if (s->state == SS_CONNECTING && target_failover(s))
             return ERR_OK;
         sess_kill(s, "connect error", 0);
-        return ERR_OK;
+        return ERR_ABRT; /* sess_kill aborted (freed) the pcb */
     }
 
     /* winner - abort the other attempt if it is still alive */
@@ -1179,6 +1551,7 @@ static err_t pcb_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
     logf_w(LOG_D, "connected fd=%d -> %s:%u (v%d)", s->fd, s->host, s->port, at->fam);
     if (!s->have_dst_ip)
         tun_dns_set_order(s->host, at->fam); /* remember the winning family */
+    spare_maybe_create(s, at->fam); /* open the next spare behind this one */
     proto_success_reply(s);
 
     /* http tail (body / rebuilt head) from inbuf */
@@ -1200,6 +1573,8 @@ static err_t pcb_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
 
 void sess_sweep(uint32_t now)
 {
+    spare_sweep(now);
+
     for (int i = 0; i < WARPW_MAX_SESSIONS; i++) {
         struct session *s = &g_sessions[i];
         if (!s->used || s->closing) continue;
@@ -1286,6 +1661,8 @@ int sess_stall_detected(uint32_t now, uint32_t stall_ms)
 
 void sess_abort_all(void)
 {
+    spare_abort_all();
+
     for (int i = 0; i < WARPW_MAX_SESSIONS; i++) {
         struct session *s = &g_sessions[i];
         if (s->used && !s->closing) sess_kill(s, "endpoint switch", 0);

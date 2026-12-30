@@ -64,7 +64,11 @@
 #define TCP_MSS                 1240
 #define LWIP_WND_SCALE          1
 #define TCP_RCV_SCALE           2
-#define TCP_WND                 (64 * 1024)
+/* 64 KB minus one: the session rx queue is bounded by the window and pbuf
+ * tot_len is 16-bit - a queue of exactly 65536 bytes wraps tot_len to 0 and
+ * silently strands the connection (queued chain freed, window never
+ * re-credited). 65535 keeps tot_len representable. */
+#define TCP_WND                 (64 * 1024 - 1)
 #define TCP_SND_BUF             (32 * 1024)
 #define TCP_SND_QUEUELEN        (2 * (TCP_SND_BUF / TCP_MSS) + 8)
 #define TCP_QUEUE_OOSEQ         0

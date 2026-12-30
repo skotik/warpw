@@ -68,9 +68,20 @@ event loop.
   simultaneously, the connection to the recorded preferred family starts
   immediately, the other family joins 250 ms later if the first has not
   connected yet, and the first established connection wins (its family is
-  remembered as the preferred one for the next connects). Literal addresses
-  from the client (SOCKS ATYP=1/4, `CONNECT [v6]:port`) are always
-  connected as requested.
+  remembered for the next connects). Literal addresses from the client
+  (SOCKS ATYP=1/4, `CONNECT [v6]:port`) are always connected as requested.
+- Speculative spare pool (`-spare [N]`, off by default): after a successful
+  connect to a host, one extra connection to the same host:port is opened
+  in advance and parked; the next request to the same host receives it
+  already established (DNS and the tunnel handshake are skipped, saving a
+  full round trip). N is the total cap across ALL hosts (default 2, hard
+  max 4); unused spares close after 20 s; handover refreshes the pool with
+  the next spare. Parked connections carry no staging buffers and keep
+  their receive window uncredited, so memory stays minimal; endpoint
+  switches abort the pool together with the sessions. Counters
+  (created/reused/expired/failed) are logged at debug level with every
+  pool event - a week of `-x 2` logging shows whether the pool pays off
+  for your traffic before making it a habit.
 - Windows builds (win32/win64): the POSIX calls are remapped through macros,
   nothing extra is compiled into the Linux binaries.
 
@@ -186,6 +197,12 @@ warpw [options] <config.conf>
              the same time, connect over the family that won last
              time (IPv6 first), and also start the other family in
              parallel after 250 ms - first established connection wins
+  -spare [N] experimental: keep up to N spare connections to recently
+             used hosts (speculative pre-connect - the next request
+             to the same host gets an already established connection
+             and skips DNS+handshake). Global cap across ALL hosts;
+             unused spares close after 20 s. N optional: default 2,
+             hard max 4. Without the flag behavior is unchanged
   -n         log DNS names being resolved (debugging aid; with -n the
              "dns: resolving NAME" lines stay at info level and mark
              real resolver queries, i.e. cache misses; the result
